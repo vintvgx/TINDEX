@@ -1158,12 +1158,15 @@ def evaluate_composite_gate(ticker: str, direction: str, price: float,
     engine's live VWAP / ORB when given, fetched bars otherwise. Fails closed
     when the score can't be computed at all.
 
-    Confirmation mode (account daily loss caps, 0.8.05): `min_composite`
-    replaces the tier bar — the score must reach it to pass, and there is
-    no MODERATE / confirm-first path at all (needs_confirm is False).
-    `min_hold_bars` additionally requires that many consecutive 1-min
-    closes beyond the breakout level. Both are enforced here so the gate
-    watch's per-minute re-check naturally retries until they are met.
+    Confirmation mode (account daily loss caps, 0.8.05; user-confirm
+    path, 0.8.08): `min_composite` is the auto-enter bar — the score
+    must reach it (with `min_hold_bars` consecutive 1-min closes
+    beyond the breakout level) to enter unattended. A STRONG score
+    below it, or the full score with the hold not yet met, passes with
+    needs_confirm — the engine pauses for the user instead of blocking
+    outright. Below STRONG (+5 or less) is still blocked. The hold
+    gates auto-entry, not the pause: the pending re-check auto-enters
+    once the hold completes. No bar data at all still fails closed.
     """
     from services.composite_technicals import compute_composite
     errors: list[str] = []
@@ -1195,16 +1198,41 @@ def evaluate_composite_gate(ticker: str, direction: str, price: float,
     available = sum(1 for r in comp["indicators"] if r["available"])
     tier = comp["tier"] if available else "NO_TRADE"
     if min_composite is not None:
-        # Confirmation mode: the score bar replaces the tier bar, and the
-        # MODERATE confirm-first path is off — only the full bar enters.
-        passed = comp["total"] >= min_composite
-        needs_confirm = False
+        # Confirmation mode (0.8.08): the full bar (+10 + hold) still
+        # auto-enters, but a STRONG score below it — or the full score
+        # with the hold not yet met — now pauses for user confirmation
+        # instead of blocking outright (2026-12-02: two losses put the
+        # account at -$343 and the +7 CALLs at 11:11 and 12:27 were
+        # blocked with no way for the user to approve them). Below
+        # STRONG (+5 or less) is still blocked outright — no prompt
+        # for a weak setup.
+        if tier == "STRONG" and comp["total"] < min_composite:
+            passed = True
+            needs_confirm = True
+        elif comp["total"] >= min_composite:
+            passed = True
+            needs_confirm = False
+        else:
+            passed = False
+            needs_confirm = False
     else:
         passed = tier in ("STRONG", "MODERATE")
         needs_confirm = tier == "MODERATE"
     if min_hold_bars:
         hold_ok = _hold_bars_ok(intraday_closes, direction, orh, orl, min_hold_bars)
-        passed = passed and hold_ok
+        if min_composite is not None:
+            # Confirmation mode: the hold gates auto-entry, not the
+            # pause. A passing score with the hold unmet pauses for the
+            # user; the pending re-check auto-enters once the hold
+            # completes (0.8.08). No bar data at all still fails closed
+            # — the hold can't be judged, so don't prompt.
+            if not intraday_closes:
+                passed = False
+                needs_confirm = False
+            elif passed and not hold_ok:
+                needs_confirm = True
+        else:
+            passed = passed and hold_ok
     else:
         hold_ok = True
     detail = ", ".join(f"{r['label']} {r['score']:+d}" for r in comp["indicators"] if r["available"])

@@ -283,16 +283,31 @@ class GateWatchMixin:
             raise
 
     def _on_bar_pending_confirmation(self, close: float) -> None:
-        """on_bar hook (hub thread). While a MODERATE confirmation is pending,
-        re-check the composite on each 1-min close: a STRONG gate stops the
-        wait on the user and auto-enters once the move confirms (rule 2a/2c of
-        the 2026-11-12 confirm-first auto-enter spec)."""
+        """on_bar hook (hub thread). While a confirmation is pending, each
+        1-min close is checked: if the price rejected back into ORB range
+        the wait ends (EXPIRED, no re-arm) — the setup is dead. Otherwise,
+        for an auto-enter-eligible pause, re-check the composite: a gate
+        at the full bar auto-enters once the move confirms (0.8.08: no
+        timer expiry; the wait ends only on user action, price rejection,
+        or session end)."""
         pc = getattr(self, "_pending_confirmation", None)
-        if not pc or not pc.get("_auto_enter"):
+        if not pc:
             return
         with self._tick_lock:
             pc = self._pending_confirmation
-            if not pc or not pc.get("_auto_enter"):
+            if not pc:
+                return
+            # Price rejected back into ORB range — the setup is dead.
+            # Applies to every pause type (auto-enter, opt-in, conflict):
+            # with no timer expiry, rejection is the only price-based
+            # end condition. Same wording as the gate-watch expiry.
+            reason = self._pending_rejection_reason(pc["direction"], close)
+            if reason:
+                self.debug.emit("INFO",
+                    f"Confirmation expired — {reason} — {pc['direction']} {pc['contract_symbol']}")
+                self._resolve_pending("EXPIRED")
+                return
+            if not pc.get("_auto_enter"):
                 return
             # Every close the hook processes advances the generation — a
             # worker still evaluating an older close is stale after this.
@@ -315,6 +330,39 @@ class GateWatchMixin:
         except Exception:
             self._pending_recheck_inflight = False
             raise
+
+    def _pending_rejection_reason(self, direction: str, close: float) -> Optional[str]:
+        """The rejection wording when a 1-min close invalidates a pending
+        confirmation, else None. Shared by the per-bar hook and the re-check
+        worker so both end the wait on the same condition (0.8.08).
+
+        Setup-specific (CodeRabbit PR #129 T1): reversal setups
+        (MUSE_REVERSAL, REVERSAL) invalidate on a close back across
+        session VWAP — the bleed-cut rule — not on the ORB level. A valid
+        MUSE PUT sits below VWAP but above ORL, so the ORB rule would
+        expire it on an unchanged close. Breakout setups keep the
+        ORB-range rule. No VWAP available (None) means no rejection —
+        fail open and keep waiting. The setup is identified by the
+        engine's profile family: the pending confirmation itself carries
+        no setup flag, and the MUSE gate snapshot ("muse_internal")
+        identifies MUSE only, not the plain REVERSAL profile."""
+        if self.profile_key in ("MUSE_REVERSAL", "REVERSAL"):
+            vwap = self._live_session_vwap()
+            if vwap is not None:
+                if direction == "PUT" and close > vwap:
+                    return f"price closed back above session VWAP ${vwap:.2f}"
+                if direction == "CALL" and close < vwap:
+                    return f"price closed back below session VWAP ${vwap:.2f}"
+            return None
+        if direction == "CALL":
+            level = self.orh
+            if level is not None and close < level:
+                return f"price closed back below the ORB high ${level:.2f}"
+        else:
+            level = self.orl
+            if level is not None and close > level:
+                return f"price closed back above the ORB low ${level:.2f}"
+        return None
 
     def _recheck_pending_confirmation(self, close: float, generation: Optional[int] = None) -> None:
         """Worker: re-evaluate the gate for a pending MODERATE confirmation.
@@ -349,6 +397,16 @@ class GateWatchMixin:
                 # the streak, and only the newer bar's evaluation may count.
                 if generation is not None and generation != self._pending_recheck_generation:
                     return
+                # Rejection re-check (0.8.08): the price may have moved
+                # back into ORB range between the hook and this worker —
+                # if so the setup is dead, resolve EXPIRED (no re-arm)
+                # instead of evaluating the gate.
+                reason = self._pending_rejection_reason(direction, close)
+                if reason:
+                    self.debug.emit("INFO",
+                        f"Confirmation expired — {reason} — {direction} {pc['contract_symbol']}")
+                    self._resolve_pending("EXPIRED")
+                    return
                 if gate is None:
                     # R4: an unevaluated close breaks the streak — a STRONG
                     # print on either side of it is not 2 consecutive closes.
@@ -356,9 +414,13 @@ class GateWatchMixin:
                     return  # data hiccup — try again on the next bar
                 # R5: tier is the authority — only a composite STRONG verdict
                 # counts. (ok and not needs_confirm alone would also pass a
-                # daily/binary-mode gate, which has no tier at all.)
+                # daily/binary-mode gate, which has no tier at all.) The
+                # gate's own mode is the authority for what was evaluated:
+                # in confirmation mode _check_technicals_gate forces
+                # composite even when the strategy configured daily, so the
+                # configured mode would wrongly block auto-enter (0.8.08).
                 tier = ((gate.get("composite") or {}).get("tier") or "")
-                strong = (bool(ok and not needs_confirm) and mode == "composite"
+                strong = (bool(ok and not needs_confirm) and gate.get("mode") == "composite"
                           and tier == "STRONG"
                           and self._beyond_breakout_level(direction, close))
                 count = self._auto_enter_streak_count(direction, strong)
@@ -512,9 +574,13 @@ class GateWatchMixin:
                     # STRONG — but only enter once the move confirms (2
                     # consecutive STRONG closes with price beyond the level).
                     # R5: tier is the authority — only a composite STRONG
-                    # verdict counts, never a daily/binary-mode pass.
+                    # verdict counts, never a daily/binary-mode pass. The
+                    # gate's own mode is the authority for what was
+                    # evaluated (0.8.08: in confirmation mode the gate is
+                    # forced to composite even when the strategy
+                    # configured daily).
                     tier = ((gate.get("composite") or {}).get("tier") or "")
-                    strong = (mode == "composite" and tier == "STRONG"
+                    strong = (gate.get("mode") == "composite" and tier == "STRONG"
                               and self._beyond_breakout_level(direction, price))
                     count = self._auto_enter_streak_count(direction, strong)
                     if count < AUTO_ENTER_STRONG_CLOSES:

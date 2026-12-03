@@ -561,16 +561,36 @@ class TradeLogger:
             logger.error("[TradeLogger] update_pending_confirmation failed: %s", e)
             return None
 
-    def expire_stale_pending_confirmations(self) -> int:
+    def expire_stale_pending_confirmations(self, now=None) -> int:
         """
-        Bulk-expire any PENDING row whose expires_at has passed, regardless of
-        whether a live in-memory ORBEngine still references it. Safety net for
-        a backend restart while a confirmation was open — ORBEngine.expire_pending_if_stale()
+        Bulk-expire stale PENDING rows, regardless of whether a live
+        in-memory ORBEngine still references them. Safety net for a backend
+        restart while a confirmation was open — ORBEngine.expire_pending_if_stale()
         only catches that case if the same engine instance survives to check its
         own state; a fresh engine after a redeploy has no memory of it at all.
+
+        Two passes (CodeRabbit PR #129 T3):
+        1. Legacy timer rows: expires_at in the past (pre-0.8.08 rows, which
+           carried a real 5-minute expiry).
+        2. Session-passed rows: created before the session-end cutoff. Since
+           0.8.08 every new row carries the far-future 2999 sentinel as
+           expires_at, so pass 1 never matches them — without this pass a
+           confirmation still open at the close would stay PENDING overnight
+           with no live engine to expire it. The cutoff is today's 16:00 ET
+           once the close has passed (so today's rows expire too), else
+           today's 00:00 ET (prior-day rows only — a same-day row is never
+           touched during market hours). `now` is a clock-injection seam
+           for tests; callers pass nothing and the wall clock is used.
         """
         try:
             now_iso = utcnow_iso()
+            now_et = now or datetime.now(ET_TZ)
+            if now_et.hour >= 16:
+                cutoff_et = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
+            else:
+                cutoff_et = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
+            cutoff_iso = cutoff_et.astimezone(timezone.utc).isoformat()
+            expired = 0
             res = (
                 self.client.table("orb_pending_confirmations")
                 .update({"status": "EXPIRED", "resolved_at": now_iso})
@@ -579,8 +599,19 @@ class TradeLogger:
                 .execute()
             )
             if res.data:
+                expired += len(res.data)
+            res = (
+                self.client.table("orb_pending_confirmations")
+                .update({"status": "EXPIRED", "resolved_at": now_iso})
+                .eq("status", "PENDING")
+                .lt("created_at", cutoff_iso)
+                .execute()
+            )
+            if res.data:
+                expired += len(res.data)
+            if expired:
                 _notify_pending()
-            return len(res.data or [])
+            return expired
         except Exception as e:
             logger.error("[TradeLogger] expire_stale_pending_confirmations failed: %s", e)
             return 0

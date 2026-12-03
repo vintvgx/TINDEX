@@ -467,7 +467,7 @@ class StrategyNotifier:
         confidence: float,
         contract: dict,
         pending_id: str,
-        expires_in_min: int,
+        expires_in_min: int | None = None,
         paper_mode: bool = True,
         conflict_context: dict | None = None,
     ):
@@ -483,23 +483,26 @@ class StrategyNotifier:
         already surface this independent of the tap (2026-07-29 redesign:
         this used to be a blocking full-screen modal that could stack two
         deep and lock up the UI).
+
+        0.8.08: confirmations no longer expire on a timer, so
+        expires_in_min is None and the push carries no expiry countdown.
         """
         tag    = _account_tag(paper_mode)
         symbol = contract.get("symbol", "")
         label  = _fmt_contract(symbol) if symbol else f"{ticker} option"
+        expiry = f"  ·  expires in {expires_in_min} min" if expires_in_min is not None else ""
         if conflict_context:
             conflict_tag = _account_tag(conflict_context.get("paper_mode", True))
             title = f"[{tag}] {ticker} Already Open — Confirm?"
             body = (
                 f"{label}  [{profile_key}]  ·  You already have an open "
                 f"{conflict_context.get('profile', 'position')} {direction} on "
-                f"{ticker} ({conflict_tag})  ·  expires in {expires_in_min} min"
+                f"{ticker} ({conflict_tag}){expiry}"
             )
         else:
             title = f"[{tag}] Confirm {ticker} Trade"
             body = (
-                f"{label}  [{profile_key}]  ·  Confidence {confidence:.0f}/100  ·  "
-                f"expires in {expires_in_min} min"
+                f"{label}  [{profile_key}]  ·  Confidence {confidence:.0f}/100{expiry}"
             )
         self._dispatch(
             title=title,

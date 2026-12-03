@@ -1,9 +1,11 @@
 """
-Confirm-first auto-enter (2026-11-12): a MODERATE entry that pauses for
-confirmation is re-checked on each 1-min close — a STRONG gate auto-enters
-without waiting on the user — and an unanswered expiry re-arms the gate watch
-instead of discarding the setup. Silence is not a decline; an explicit Skip,
-a confirm_entry opt-in pause, and a ticker-conflict pause still die on expiry.
+Confirm-first auto-enter (2026-11-12, TTL removed 0.8.08): a MODERATE entry
+that pauses for confirmation is re-checked on each 1-min close — a STRONG
+gate auto-enters without waiting on the user. There is no timer expiry
+anymore: the wait ends only on user Approve/Skip, the price rejecting back
+into ORB range, or session end. An explicit Skip still kills the wait
+immediately. The expiry → re-arm path (EXPIRED_REARMED) is gone with the
+TTL — the pending confirmation's own re-check IS the watch.
 """
 import os
 import sys
@@ -70,9 +72,26 @@ def _pause(eng, require_confirm=True, watch_deadline=None, conflict=None):
     return eng._pending_confirmation
 
 
-def _backdate_expired(eng):
+def _backdate_created(eng, minutes=10):
+    """Move the pending confirmation's created_at back, simulating time
+    passing while the user hasn't answered (0.8.08: the old 5-min TTL
+    would have expired it by now)."""
     pc = eng._pending_confirmation
-    pc["expires_at"] = (datetime.now(ET) - timedelta(minutes=1)).isoformat()
+    pc["created_at"] = (datetime.now(ET) - timedelta(minutes=minutes)).isoformat()
+
+
+def _watch(eng, gate=None, mode="composite"):
+    """Start a gate watch directly (0.8.08: the expiry → re-arm path is
+    gone, so watch-path re-check tests build their watch here instead of
+    via an expired confirmation). auto_enter=True mirrors what the old
+    re-armed watch carried — it selects the 2-close STRONG confirmation
+    path in _recheck_gate_watch, which is the path these tests exercise.
+    (In production no fresh watch gets auto_enter anymore; the branch
+    survives only for rows restored from before the deploy.)"""
+    gate = gate or _gate(passed=False, needs_confirm=False, matched=4, tier="MODERATE")
+    assert eng._start_gate_watch("CALL", 765.0, gate, mode) is True
+    eng._gate_watch["auto_enter"] = True
+    return eng._gate_watch
 
 
 # ── the pause itself ─────────────────────────────────────────────────────────
@@ -145,28 +164,29 @@ def test_approve_still_works_after_refactor():
     assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "APPROVED"
 
 
-# ── expiry → re-arm (rule 1) ─────────────────────────────────────────────────
+# ── no timer expiry (0.8.08) ─────────────────────────────────────────────────
 
-def test_unanswered_expiry_rearms_the_watch():
+def test_no_timer_expiry_pending_persists_past_old_ttl():
     eng = _engine()
     deadline = (datetime.now(ET) + timedelta(hours=1), "2h without confirmation")
     _pause(eng, watch_deadline=deadline)
-    _backdate_expired(eng)
-    assert eng.expire_pending_if_stale() is True
-    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED_REARMED"
-    w = eng._gate_watch
-    assert w is not None and w["direction"] == "CALL" and w["auto_enter"] is True
-    assert w["expires_at"] == deadline[0]          # original deadline preserved
-    assert w["expiry_reason"] == deadline[1]
-    eng.notifier.notify_gate_watch_started.assert_not_called()   # silent re-arm
+    # PR #129 T4: the clock is pinned to a daytime instant — reading the
+    # wall clock made this fail whenever the suite ran after 4:00 PM ET.
+    now = datetime.now(ET).replace(hour=10, minute=30, second=0, microsecond=0)
+    eng._pending_confirmation["created_at"] = (now - timedelta(minutes=10)).isoformat()
+    assert eng.expire_pending_if_stale(now=now) is False
+    assert eng._pending_confirmation is not None
+    assert eng._gate_watch is None   # no expiry, so no re-arm either
 
 
-def test_opt_in_expiry_dies_without_rearm():
+def test_opt_in_pause_also_has_no_timer_expiry():
     eng = _engine()
     _pause(eng, require_confirm=False)
-    _backdate_expired(eng)
-    assert eng.expire_pending_if_stale() is True
-    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
+    # PR #129 T4: same clock pin as above — this failed after 4:00 PM ET too.
+    now = datetime.now(ET).replace(hour=10, minute=30, second=0, microsecond=0)
+    eng._pending_confirmation["created_at"] = (now - timedelta(minutes=10)).isoformat()
+    assert eng.expire_pending_if_stale(now=now) is False
+    assert eng._pending_confirmation is not None
     assert eng._gate_watch is None
 
 
@@ -176,48 +196,6 @@ def test_skip_does_not_rearm():
     assert eng.skip_pending_entry("p1") == {"status": "ok"}
     assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "SKIPPED"
     assert eng._gate_watch is None
-
-
-# ── re-armed watch: MODERATE keeps watching, STRONG enters (rules 2b/3) ─────
-
-def test_rearmed_watch_moderate_keeps_watching_no_second_pause():
-    eng = _engine(gate_results=[MODERATE])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
-    eng._enter_trade = MagicMock()
-    eng._recheck_gate_watch(w["id"], 765.0)
-    eng._enter_trade.assert_not_called()            # no second confirmation
-    assert eng._gate_watch is not None             # watch still alive
-
-
-def test_rearmed_watch_strong_enters_after_two_closes():
-    eng = _engine(gate_results=[STRONG, STRONG])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
-    eng._enter_trade = MagicMock()
-    eng._recheck_gate_watch(w["id"], 765.0)
-    eng._enter_trade.assert_not_called()            # 1st STRONG close: confirming
-    eng._recheck_gate_watch(w["id"], 765.0)
-    eng._enter_trade.assert_called_once()
-    assert eng._enter_trade.call_args.kwargs["gate_result"] is False  # STRONG: no confirm
-    assert eng._gate_watch is None                  # watch consumed by the entry
-
-
-def test_rearmed_watch_failed_gate_resets_streak():
-    eng = _engine(gate_results=[STRONG, FAILED, STRONG, STRONG])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
-    eng._enter_trade = MagicMock()
-    eng._recheck_gate_watch(w["id"], 765.0)         # STRONG: streak 1
-    eng._recheck_gate_watch(w["id"], 765.0)         # FAILED: streak 0
-    eng._recheck_gate_watch(w["id"], 765.0)         # STRONG: streak 1
-    eng._enter_trade.assert_not_called()
 
 
 # ── CodeRabbit PR #124 fixes ─────────────────────────────────────────────────
@@ -288,29 +266,12 @@ def test_r4_none_gate_resets_streak_pending_path():
 
 def test_r4_none_gate_resets_streak_watch_path():
     eng = _engine(gate_results=[STRONG, (False, False, None), STRONG])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
+    w = _watch(eng)
     eng._enter_trade = MagicMock()
     eng._recheck_gate_watch(w["id"], 765.0)   # STRONG: 1
     eng._recheck_gate_watch(w["id"], 765.0)   # None: reset
     eng._recheck_gate_watch(w["id"], 765.0)   # STRONG: 1 again
     eng._enter_trade.assert_not_called()
-
-
-def test_r4_expiry_handoff_preserves_streak():
-    eng = _engine(gate_results=[STRONG, STRONG])
-    _pause(eng)
-    eng._recheck_pending_confirmation(765.0)   # STRONG: streak 1
-    assert eng._auto_enter_streak == {"direction": "CALL", "count": 1}
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    assert eng._auto_enter_streak == {"direction": "CALL", "count": 1}  # survives the handoff
-    w = eng._gate_watch
-    eng._enter_trade = MagicMock()
-    eng._recheck_gate_watch(w["id"], 765.0)   # STRONG: streak 2 → enter
-    eng._enter_trade.assert_called_once()
 
 
 def test_r4_inflight_skip_resets_streak_pending_path():
@@ -324,10 +285,7 @@ def test_r4_inflight_skip_resets_streak_pending_path():
 
 def test_r4_inflight_skip_resets_streak_watch_path():
     eng = _engine(gate_results=[STRONG])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
+    w = _watch(eng)
     eng._recheck_gate_watch(w["id"], 765.0)   # STRONG: streak 1
     eng._gate_watch_inflight = True
     eng._on_bar_gate_watch(765.0)             # skipped close — streak 0
@@ -355,16 +313,13 @@ def test_r5_composite_moderate_tier_with_no_confirm_flag_does_not_count():
     eng._execute_entry.assert_not_called()
 
 
-def test_r5_daily_mode_pass_does_not_enter_rearmed_watch():
+def test_r5_daily_mode_pass_does_not_enter_gate_watch():
     daily = (True, False, {"mode": "daily", "passed": True, "needs_confirm": False,
                            "matched": 4, "total": 4, "summary": "4/4"})
     eng = _engine()
     eng.config["technicals_gate"]["mode"] = "daily"
     eng._check_technicals_gate = MagicMock(side_effect=[daily, daily])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
+    w = _watch(eng)
     eng._enter_trade = MagicMock()
     eng._recheck_gate_watch(w["id"], 765.0)
     eng._recheck_gate_watch(w["id"], 765.0)
@@ -402,62 +357,6 @@ def test_r7_conflict_blocks_unattended_entry_pending_stays_open():
     eng._find_ticker_conflict = lambda d: None       # conflict cleared
     eng._recheck_pending_confirmation(765.0)   # STRONG: enters
     eng._execute_entry.assert_called_once()
-
-
-def test_r8_dead_deadline_resolves_expired_not_rearmed():
-    eng = _engine()
-    dead = (datetime.now(ET) - timedelta(minutes=1), "2h without confirmation")
-    _pause(eng, watch_deadline=dead)
-    _backdate_expired(eng)
-    assert eng.expire_pending_if_stale() is True
-    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
-    assert eng._gate_watch is None
-
-
-def test_r9_watch_off_rearm_survives_rechecks_and_enters():
-    eng = _engine(gate_results=[STRONG, STRONG])
-    eng.config["technicals_gate"]["watch"] = False
-    deadline = (datetime.now(ET) + timedelta(hours=1), "2h without confirmation")
-    _pause(eng, watch_deadline=deadline)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
-    assert w is not None and w["auto_enter"] is True
-    eng._enter_trade = MagicMock()
-    eng._recheck_gate_watch(w["id"], 765.0)   # STRONG: 1 — watch must survive
-    assert eng._gate_watch is not None
-    eng._recheck_gate_watch(w["id"], 765.0)   # STRONG: 2 — enter
-    eng._enter_trade.assert_called_once()
-    assert eng._gate_watch is None
-
-
-def test_r9_watch_off_rearm_survives_restart_restore():
-    eng = _engine()
-    eng.config["technicals_gate"]["watch"] = False
-    deadline = (datetime.now(ET) + timedelta(hours=1), "2h without confirmation")
-    _pause(eng, watch_deadline=deadline)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
-    assert w is not None
-    # The restore row must come from what _rearm_gate_watch actually
-    # persisted — not a fabricated auto_enter=True, which would pass even
-    # if the persist never happened and a real restart could not restore
-    # the watch when technicals_gate.watch is off.
-    create_row = eng.logger.create_gate_watch.call_args[0][0]
-    updates = [c[0][1] for c in eng.logger.update_gate_watch.call_args_list]
-    assert {"auto_enter": True} in updates
-    persisted = next(u for u in updates if u.get("auto_enter") is True)
-    now = datetime.now(ET)
-    row = dict(create_row)
-    row.update(created_at=now.isoformat(), kind="breakout",
-               auto_enter=persisted["auto_enter"])
-    eng.logger.list_gate_watches.return_value = [row]
-    eng._gate_watch = None   # simulate the restart clearing in-memory state
-    eng.restore_gate_watch()
-    assert eng._gate_watch is not None
-    assert eng._gate_watch["auto_enter"] is True
-    assert eng._gate_watch["id"] == w["id"]
 
 
 # ── CodeRabbit second review (5879731114) ────────────────────────────────────
@@ -502,10 +401,7 @@ def test_stale_pending_worker_discarded_after_newer_close():
 
 def test_stale_watch_worker_discarded_after_newer_close():
     eng = _engine(gate_results=[STRONG, STRONG, STRONG])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
+    w = _watch(eng)
     eng._enter_trade = MagicMock()
     ex = _CaptureExecutor()
     orig = gw._WATCH_EXECUTOR
@@ -543,10 +439,7 @@ def test_inactive_skip_resets_streak_pending_path():
 
 def test_inactive_skip_resets_streak_watch_path():
     eng = _engine(gate_results=[STRONG])
-    _pause(eng)
-    _backdate_expired(eng)
-    eng.expire_pending_if_stale()
-    w = eng._gate_watch
+    w = _watch(eng)
     eng._recheck_gate_watch(w["id"], 765.0)   # streak 1
     eng.config["active"] = False
     eng._on_bar_gate_watch(765.0)             # skipped while paused — reset

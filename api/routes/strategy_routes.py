@@ -1377,20 +1377,22 @@ def sweep_pending_confirmations():
     supabase/migrations/20260707_confirm_entry_sweep_cron.sql), same pattern as
     the daily-review/0DTE-scan jobs migrated off in-process APScheduler.
 
-    Expires any pending confirmation whose expires_at has passed: first via
-    each live in-memory engine (so its preview price stream is unsubscribed
-    cleanly), then a DB-level bulk expiry as a safety net for confirmations
-    left behind by an engine that no longer exists (e.g. after a redeploy).
+    Expires stale pending confirmations: first via each live in-memory
+    engine (so its preview price stream is unsubscribed cleanly), then a
+    DB-level bulk expiry as a safety net for confirmations left behind by
+    an engine that no longer exists (e.g. after a redeploy).
 
-    Cheap early-return outside market hours — no pending confirmation can
-    exist outside the trading day (0DTE-only strategies), so there's
-    nothing to sweep. Belt-and-suspenders alongside the cron's own Mon-Fri
-    schedule (see the migration referenced above) in case this ever gets
-    pinged off-schedule (redeploy artifact, misconfigured cron, etc).
+    The session-end cleanup runs even outside market hours (CodeRabbit
+    PR #129 T3): since 0.8.08 there is no timer expiry, so the old
+    early-return left a confirmation still open at the 4 PM close sitting
+    as PENDING overnight — listed by GET /pending-confirmations until the
+    first market-hours sweep on a later day. The pg_cron pings every minute
+    around the clock, so running the cleanup here expires the day's rows at
+    the first post-close sweep. expire_pending_if_stale only fires after
+    the session end, so an outside-hours run is a no-op for a same-day row
+    before 16:00. Gate watches still ride the market-hours path only —
+    their deadlines pass during the session.
     """
-    if not is_market_hours():
-        return jsonify({"status": "ok", "skipped": "outside market hours", "engine_expired": 0, "bulk_expired": 0})
-
     engine_expired = 0
     for sid, eng in _all_engines():
         try:
@@ -1399,6 +1401,11 @@ def sweep_pending_confirmations():
         except Exception as e:
             logger.error("[strategy] Confirmation sweep failed for %s: %s", sid, e)
     bulk_expired = logger_svc.expire_stale_pending_confirmations()
+
+    if not is_market_hours():
+        return jsonify({"status": "ok", "skipped": "outside market hours",
+                        "engine_expired": engine_expired, "bulk_expired": bulk_expired,
+                        "watches_expired": 0})
 
     # Gate watches ride the same sweep: a deadline can pass with no bar to
     # notice it (quiet ticker, dead hub).
