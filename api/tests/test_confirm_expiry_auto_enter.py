@@ -170,8 +170,11 @@ def test_no_timer_expiry_pending_persists_past_old_ttl():
     eng = _engine()
     deadline = (datetime.now(ET) + timedelta(hours=1), "2h without confirmation")
     _pause(eng, watch_deadline=deadline)
-    _backdate_created(eng, minutes=10)   # 10+ min past the old 5-min TTL
-    assert eng.expire_pending_if_stale() is False
+    # PR #129 T4: the clock is pinned to a daytime instant — reading the
+    # wall clock made this fail whenever the suite ran after 4:00 PM ET.
+    now = datetime.now(ET).replace(hour=10, minute=30, second=0, microsecond=0)
+    eng._pending_confirmation["created_at"] = (now - timedelta(minutes=10)).isoformat()
+    assert eng.expire_pending_if_stale(now=now) is False
     assert eng._pending_confirmation is not None
     assert eng._gate_watch is None   # no expiry, so no re-arm either
 
@@ -179,8 +182,10 @@ def test_no_timer_expiry_pending_persists_past_old_ttl():
 def test_opt_in_pause_also_has_no_timer_expiry():
     eng = _engine()
     _pause(eng, require_confirm=False)
-    _backdate_created(eng, minutes=10)
-    assert eng.expire_pending_if_stale() is False
+    # PR #129 T4: same clock pin as above — this failed after 4:00 PM ET too.
+    now = datetime.now(ET).replace(hour=10, minute=30, second=0, microsecond=0)
+    eng._pending_confirmation["created_at"] = (now - timedelta(minutes=10)).isoformat()
+    assert eng.expire_pending_if_stale(now=now) is False
     assert eng._pending_confirmation is not None
     assert eng._gate_watch is None
 

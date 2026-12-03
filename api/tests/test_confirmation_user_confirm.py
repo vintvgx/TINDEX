@@ -187,12 +187,16 @@ def test_rejection_recheck_in_worker_ends_wait(monkeypatch):
 # ── 4. no timer expiry ───────────────────────────────────────────────────────
 
 def test_no_timer_expiry_pending_survives_past_old_ttl(monkeypatch):
+    # PR #129 T4: the clock is pinned to a daytime instant — the old version
+    # read the wall clock, so this failed whenever the suite ran after
+    # 4:00 PM ET.
     _confirm_mode()
     eng = _engine(gate_results=[PLUS7])
     _enter(eng, monkeypatch)
     pc = eng._pending_confirmation
-    pc["created_at"] = (datetime.now(ET) - timedelta(minutes=10)).isoformat()
-    assert eng.expire_pending_if_stale() is False
+    now = datetime.now(ET).replace(hour=10, minute=30, second=0, microsecond=0)
+    pc["created_at"] = (now - timedelta(minutes=10)).isoformat()
+    assert eng.expire_pending_if_stale(now=now) is False
     assert eng._pending_confirmation is not None
     assert eng._gate_watch is None
 
@@ -204,6 +208,20 @@ def test_session_end_sweep_expires_open_confirmation(monkeypatch):
     pc = eng._pending_confirmation
     pc["created_at"] = (datetime.now(ET) - timedelta(days=1)).isoformat()
     assert eng.expire_pending_if_stale() is True
+    assert eng._pending_confirmation is None
+    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
+
+
+def test_session_end_sweep_expires_same_day_after_close(monkeypatch):
+    # Same-day variant of the session-end rule: the clock pinned after
+    # 4:00 PM ET expires a wait created earlier the same day (PR #129 T4).
+    _confirm_mode()
+    eng = _engine(gate_results=[PLUS7])
+    _enter(eng, monkeypatch)
+    pc = eng._pending_confirmation
+    now = datetime.now(ET).replace(hour=16, minute=5, second=0, microsecond=0)
+    pc["created_at"] = (now - timedelta(hours=2)).isoformat()
+    assert eng.expire_pending_if_stale(now=now) is True
     assert eng._pending_confirmation is None
     assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
 
@@ -272,3 +290,186 @@ def test_notify_confirm_entry_keeps_expiry_when_given():
                            expires_in_min=5, paper_mode=True)
     body = n._dispatch.call_args.kwargs["body"]
     assert "expires in 5 min" in body
+
+
+# ── 6. reversal confirmations use the VWAP-cross rule (PR #129 T1) ───────────
+
+CONTRACT_PUT = {"symbol": "SPY261112P00760000", "strike": 760, "ask": 1.19}
+MUSE_SNAPSHOT = {"mode": "muse_internal",
+                 "summary": "MUSE internal gate: scorer fire + 3-bar VWAP hold + intraday technicals ≥5"}
+
+
+def _muse_engine(vwap):
+    """A MUSE_REVERSAL engine with a stubbed session VWAP (the real one
+    reads the hub status, which the test harness can't provide)."""
+    eng = _engine()
+    eng.profile_key = "MUSE_REVERSAL"
+    eng.profile = get_profile("MUSE_REVERSAL")
+    eng._live_session_vwap = lambda: vwap
+    return eng
+
+
+def _pause_direct(eng, direction, trigger, contract, require_confirm=False):
+    ORBEngine._pause_for_confirmation(
+        eng, direction, trigger, contract, 3, dict(eng.profile),
+        require_confirm=require_confirm, gate_snapshot=MUSE_SNAPSHOT)
+    return eng._pending_confirmation
+
+
+def test_muse_put_below_vwap_above_orl_survives_hook():
+    # T1's example: VWAP=766, ORL=758, price=765 — a valid MUSE PUT below
+    # VWAP but above ORL. The ORB rule would have expired it on an
+    # unchanged close; the VWAP-cross rule keeps it waiting.
+    eng = _muse_engine(766.0)
+    _pause_direct(eng, "PUT", 765.00, CONTRACT_PUT)
+    eng._on_bar_pending_confirmation(765.0)
+    assert eng._pending_confirmation is not None
+    eng._execute_entry.assert_not_called()
+
+
+def test_muse_put_crossing_above_vwap_expires():
+    eng = _muse_engine(766.0)
+    _pause_direct(eng, "PUT", 765.00, CONTRACT_PUT)
+    eng._on_bar_pending_confirmation(767.0)   # close back above session VWAP
+    assert eng._pending_confirmation is None
+    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
+    eng._execute_entry.assert_not_called()
+
+
+def test_muse_call_crossing_below_vwap_expires():
+    eng = _muse_engine(766.0)
+    _pause_direct(eng, "CALL", 767.00, CONTRACT)
+    eng._on_bar_pending_confirmation(765.0)   # close back below session VWAP
+    assert eng._pending_confirmation is None
+    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
+
+
+def test_muse_call_above_vwap_survives_hook():
+    eng = _muse_engine(766.0)
+    _pause_direct(eng, "CALL", 767.00, CONTRACT)
+    eng._on_bar_pending_confirmation(767.0)
+    assert eng._pending_confirmation is not None
+
+
+def test_reversal_put_with_no_vwap_keeps_waiting():
+    # No session VWAP available (hub hasn't published one) — fail open and
+    # keep waiting rather than expiring on a rule that can't be evaluated.
+    eng = _muse_engine(None)
+    _pause_direct(eng, "PUT", 765.00, CONTRACT_PUT)
+    eng._on_bar_pending_confirmation(765.0)   # above ORL — the ORB rule would expire it
+    assert eng._pending_confirmation is not None
+
+
+def test_breakout_put_above_orl_still_expires():
+    # Control: a breakout setup (TREND_RIDER) still uses the ORB rule — a
+    # PUT closing back above ORL is dead.
+    eng = _engine()
+    _pause_direct(eng, "PUT", 757.00, CONTRACT_PUT)
+    eng._on_bar_pending_confirmation(759.0)   # close back above ORL $758.00
+    assert eng._pending_confirmation is None
+    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
+
+
+# ── 7. session bounds gate approval and auto-enter (PR #129 T2) ──────────────
+
+def _pinned_now(hour, minute=0):
+    """A fixed ET instant today, for the bounds checks' clock injection."""
+    return datetime.now(ET).replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+
+def _pending_with_window(eng, monkeypatch, now):
+    """A confirmation-mode +7 pause whose created_at is 30 min before `now`."""
+    _confirm_mode()
+    _enter(eng, monkeypatch)
+    pc = eng._pending_confirmation
+    assert pc is not None
+    pc["created_at"] = (now - timedelta(minutes=30)).isoformat()
+    return pc
+
+
+def test_approve_after_breakout_window_rejected(monkeypatch):
+    # TREND_RIDER's window ends 12:45 ET (ORB close 9:45 + 180 min) — an
+    # approval at 13:00 is out of bounds, the setup is dead.
+    eng = _engine(gate_results=[PLUS7])
+    eng.bypass_breakout_window = False
+    now = _pinned_now(13, 0)
+    _pending_with_window(eng, monkeypatch, now)
+    result = eng.approve_pending_entry("p1", now=now)
+    assert result["status"] == "error"
+    assert "breakout window" in result["message"]
+    assert eng._pending_confirmation is None
+    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
+    eng._execute_entry.assert_not_called()
+
+
+def test_approve_within_window_ok(monkeypatch):
+    eng = _engine(gate_results=[PLUS7])
+    eng.bypass_breakout_window = False
+    now = _pinned_now(12, 0)
+    _pending_with_window(eng, monkeypatch, now)
+    assert eng.approve_pending_entry("p1", now=now) == {"status": "ok"}
+    eng._execute_entry.assert_called_once()
+
+
+def test_approve_after_session_end_rejected(monkeypatch):
+    eng = _engine(gate_results=[PLUS7])
+    eng.bypass_breakout_window = False
+    now = _pinned_now(16, 5)
+    _pending_with_window(eng, monkeypatch, now)
+    result = eng.approve_pending_entry("p1", now=now)
+    assert result["status"] == "error"
+    assert "session ended" in result["message"]
+    assert eng._pending_confirmation is None
+    eng._execute_entry.assert_not_called()
+
+
+def test_approve_prior_day_created_rejected(monkeypatch):
+    _confirm_mode()
+    eng = _engine(gate_results=[PLUS7])
+    eng.bypass_breakout_window = False
+    _enter(eng, monkeypatch)
+    pc = eng._pending_confirmation
+    now = _pinned_now(10, 0)
+    pc["created_at"] = (now - timedelta(days=1)).isoformat()
+    result = eng.approve_pending_entry("p1", now=now)
+    assert result["status"] == "error"
+    assert "prior session" in result["message"]
+    assert eng._pending_confirmation is None
+    eng._execute_entry.assert_not_called()
+
+
+def test_approve_session_skipped_rejected(monkeypatch):
+    eng = _engine(gate_results=[PLUS7])
+    eng.bypass_breakout_window = False
+    now = _pinned_now(12, 0)
+    _pending_with_window(eng, monkeypatch, now)
+    eng.session_skipped = True
+    result = eng.approve_pending_entry("p1", now=now)
+    assert result["status"] == "error"
+    assert "session skipped" in result["message"]
+    assert eng._pending_confirmation is None
+    eng._execute_entry.assert_not_called()
+
+
+def test_approve_bypass_window_ignores_deadline(monkeypatch):
+    # bypass_breakout_window strategies never had a window — the deadline
+    # check skips them, same as _process_tick.
+    eng = _engine(gate_results=[PLUS7])
+    eng.bypass_breakout_window = True
+    now = _pinned_now(13, 0)
+    _pending_with_window(eng, monkeypatch, now)
+    assert eng.approve_pending_entry("p1", now=now) == {"status": "ok"}
+    eng._execute_entry.assert_called_once()
+
+
+def test_auto_enter_after_window_resolves_expired(monkeypatch):
+    # The worker's auto-enter path enforces the same bounds — a +10
+    # strengthening after the window must not enter.
+    eng = _engine(gate_results=[PLUS7])
+    eng.bypass_breakout_window = False
+    now = _pinned_now(13, 0)
+    _pending_with_window(eng, monkeypatch, now)
+    assert eng._auto_enter_pending(now=now) is False
+    assert eng._pending_confirmation is None
+    assert eng.logger.update_pending_confirmation.call_args[0][1]["status"] == "EXPIRED"
+    eng._execute_entry.assert_not_called()

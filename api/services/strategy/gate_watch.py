@@ -332,10 +332,28 @@ class GateWatchMixin:
             raise
 
     def _pending_rejection_reason(self, direction: str, close: float) -> Optional[str]:
-        """The gate-watch rejection wording when a 1-min close is back
-        inside ORB range (CALL below ORH, PUT above ORL), else None.
-        Shared by the per-bar hook and the re-check worker so both end
-        the wait on the same condition (0.8.08)."""
+        """The rejection wording when a 1-min close invalidates a pending
+        confirmation, else None. Shared by the per-bar hook and the re-check
+        worker so both end the wait on the same condition (0.8.08).
+
+        Setup-specific (CodeRabbit PR #129 T1): reversal setups
+        (MUSE_REVERSAL, REVERSAL) invalidate on a close back across
+        session VWAP — the bleed-cut rule — not on the ORB level. A valid
+        MUSE PUT sits below VWAP but above ORL, so the ORB rule would
+        expire it on an unchanged close. Breakout setups keep the
+        ORB-range rule. No VWAP available (None) means no rejection —
+        fail open and keep waiting. The setup is identified by the
+        engine's profile family: the pending confirmation itself carries
+        no setup flag, and the MUSE gate snapshot ("muse_internal")
+        identifies MUSE only, not the plain REVERSAL profile."""
+        if self.profile_key in ("MUSE_REVERSAL", "REVERSAL"):
+            vwap = self._live_session_vwap()
+            if vwap is not None:
+                if direction == "PUT" and close > vwap:
+                    return f"price closed back above session VWAP ${vwap:.2f}"
+                if direction == "CALL" and close < vwap:
+                    return f"price closed back below session VWAP ${vwap:.2f}"
+            return None
         if direction == "CALL":
             level = self.orh
             if level is not None and close < level:

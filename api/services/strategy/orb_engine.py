@@ -2560,8 +2560,47 @@ class ORBEngine(GateWatchMixin):
 
         self._resolve_pending(status)
 
+    def _pending_session_bounds_reason(self, pc: dict,
+                                         now: Optional[datetime] = None) -> Optional[str]:
+        """Reason a pending confirmation must not execute now, or None.
+
+        0.8.08 removed the 5-minute expiry, so a confirmation can sit open
+        for hours — the old TTL used to reject a late approval for free.
+        The session bounds are the replacement (CodeRabbit PR #129 T2): a
+        pending entry may only execute while its breakout window is still
+        open (ORB close + profile breakout_time_limit_min — the same window
+        that bounds a fresh signal in _process_tick, and the same deadline
+        the confirmed gate watch retains), the session hasn't been skipped,
+        and the session hasn't ended (16:00 ET, same definition as
+        expire_pending_if_stale). A confirmation created on a prior session
+        is out of bounds too. Checked before both a manual approval and
+        an auto-enter. `now` is a clock-injection seam for tests; callers
+        pass nothing and the wall clock is used."""
+        if self.session_skipped:
+            return "session skipped"
+        now_et = now or datetime.now(ET)
+        created = pc.get("created_at")
+        try:
+            created_dt = datetime.fromisoformat(created) if created else now_et
+        except (TypeError, ValueError):
+            created_dt = now_et
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=ET)
+        if created_dt.astimezone(ET).date() < now_et.date():
+            return "created on a prior session"
+        if now_et.hour >= 16:
+            return "session ended"
+        if not self.bypass_breakout_window:
+            orb_close = now_et.replace(hour=9, minute=45, second=0, microsecond=0)
+            limit_min = self.profile.get("breakout_time_limit_min", 45)
+            deadline = orb_close + timedelta(minutes=limit_min)
+            if now_et > deadline:
+                return f"breakout window ended {deadline.strftime('%H:%M ET')}"
+        return None
+
     def approve_pending_entry(self, pending_id: str,
-                               overrides: dict | None = None) -> dict:
+                               overrides: dict | None = None,
+                               now: Optional[datetime] = None) -> dict:
         """
         User tapped Enter in the confirmation modal. Submits the order using the
         exact contract/profile already shown to the user (qty defaults to what
@@ -2571,6 +2610,8 @@ class ORBEngine(GateWatchMixin):
 
         NOTE: guarded by _tick_lock so a near-simultaneous approve+skip (or
         approve racing the expiry sweep) can't both act on the same pending row.
+        `now` is a clock-injection seam for tests (see
+        _pending_session_bounds_reason); the route passes nothing.
         """
         with self._tick_lock:
             pc = self._pending_confirmation
@@ -2585,22 +2626,43 @@ class ORBEngine(GateWatchMixin):
                     "but the confirmation had already expired")
                 self._resolve_pending("EXPIRED")
                 return {"status": "error", "message": "Confirmation expired"}
+            bounds_reason = self._pending_session_bounds_reason(pc, now=now)
+            if bounds_reason:
+                self.debug.emit("WARN",
+                    f"Approve requested for {pc['direction']} {pc['contract_symbol']} "
+                    f"but the confirmation is out of bounds ({bounds_reason})")
+                self._resolve_pending("EXPIRED")
+                return {"status": "error",
+                        "message": f"Confirmation expired — {bounds_reason}"}
 
             self._enter_pending(pc, overrides, "APPROVED")
             return {"status": "ok"}
 
-    def _auto_enter_pending(self) -> bool:
+    def _auto_enter_pending(self, now: Optional[datetime] = None) -> bool:
         """
         Enter a MODERATE pending confirmation without user input: the gate
         strengthened to STRONG and the move confirmed (2 consecutive STRONG
         closes, rule 2a/2c of the 2026-11-12 confirm-first auto-enter spec).
         Caller must hold _tick_lock. Returns True if an entry executed.
+        `now` is a clock-injection seam for tests (see
+        _pending_session_bounds_reason); the re-check worker passes nothing.
         """
         pc = self._pending_confirmation
         if not pc or not pc.get("_auto_enter"):
             return False
         if _pending_expired(pc):
             return False  # expired — the sweep owns expiry now
+        # Session bounds (CodeRabbit PR #129 T2): the window that bounds a
+        # fresh signal bounds an auto-enter too — unlike a ticker conflict
+        # (below), which can clear, a passed window never re-opens, so
+        # resolve EXPIRED instead of leaving the row open.
+        bounds_reason = self._pending_session_bounds_reason(pc, now=now)
+        if bounds_reason:
+            self.debug.emit("INFO",
+                f"Auto-enter blocked — {bounds_reason} — expiring "
+                f"{pc['direction']} {pc['contract_symbol']}")
+            self._resolve_pending("EXPIRED")
+            return False
         # R7: a ticker conflict arising during the confirmation window must
         # block unattended entry. Leave the row open for the user — the
         # expiry sweep owns the expiry (spec §6: conflict pauses die on
@@ -2631,7 +2693,7 @@ class ORBEngine(GateWatchMixin):
             self._resolve_pending("SKIPPED")
             return {"status": "ok"}
 
-    def expire_pending_if_stale(self) -> bool:
+    def expire_pending_if_stale(self, now: Optional[datetime] = None) -> bool:
         """
         Called by the periodic sweep (pg_cron → POST /pending-confirmations/sweep).
         Returns True if a stale confirmation was found and expired.
@@ -2644,23 +2706,28 @@ class ORBEngine(GateWatchMixin):
         (or one created on a prior day), so a stale PENDING row never
         survives overnight. A user Skip still kills the wait immediately,
         no re-arm — there is no expiry to re-arm from.
+
+        `now` is a clock-injection seam for tests (CodeRabbit PR #129 T4):
+        the sweep passes nothing and the wall clock is used. Without it the
+        no-timer tests — which assert a 10-minute-old confirmation survives
+        — fail whenever the suite runs after 4:00 PM ET.
         """
         with self._tick_lock:
             pc = self._pending_confirmation
             if not pc:
                 return False
-            now = datetime.now(ET)
+            now_et = now or datetime.now(ET)
             created = pc.get("created_at")
             try:
-                created_dt = datetime.fromisoformat(created) if created else now
+                created_dt = datetime.fromisoformat(created) if created else now_et
             except (TypeError, ValueError):
-                created_dt = now
+                created_dt = now_et
             if created_dt.tzinfo is None:
                 created_dt = created_dt.replace(tzinfo=ET)
             created_et = created_dt.astimezone(ET)
             session_ended = (
-                now.date() > created_et.date()
-                or (now.date() == created_et.date() and now.hour >= 16)
+                now_et.date() > created_et.date()
+                or (now_et.date() == created_et.date() and now_et.hour >= 16)
             )
             if not session_ended:
                 return False
