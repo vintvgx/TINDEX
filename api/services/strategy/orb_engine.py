@@ -113,11 +113,28 @@ STRATEGY_DEFAULTS = {
     "id":                      None,
 }
 
-# How long a pending trade confirmation stays valid before it's auto-expired
-# (treated as a skip). 0DTE breakouts age fast; longer than this and the
-# contract/price the user would be approving is no longer representative of
-# the signal that triggered it.
-PENDING_CONFIRMATION_TTL_MIN = 5
+# 0.8.08: pending trade confirmations no longer expire on a timer
+# (Kareem: "remove the time out when awaiting confirmation"). A
+# confirmation now waits until the user approves/skips, the price
+# rejects back into ORB range, or the session ends. expires_at is a
+# far-future sentinel — the orb_pending_confirmations.expires_at
+# column is NOT NULL, so None can't be written without a migration;
+# the sentinel keeps the insert and the bulk-expire sweep working
+# unchanged while never firing. (A follow-up migration could drop
+# the NOT NULL, but it is not required for this change.)
+PENDING_CONFIRMATION_NO_EXPIRY = datetime(2999, 1, 1, tzinfo=ET)
+
+
+def _pending_expired(pc: dict) -> bool:
+    """True when a pending confirmation's expiry has passed. The 0.8.08
+    far-future sentinel — or a missing/None expires_at — never expires."""
+    expires_at = pc.get("expires_at")
+    if not expires_at:
+        return False
+    try:
+        return datetime.now(ET) > datetime.fromisoformat(expires_at)
+    except (TypeError, ValueError):
+        return False
 
 VIX_MIN = 13.0
 MIN_ORB_RANGE_PCT = 0.0005
@@ -1178,16 +1195,18 @@ class ORBEngine(GateWatchMixin):
         bar's), and this engine's ORB high/low. Fails closed: if the gate
         can't be evaluated, the entry is blocked, not waved through.
 
-        Confirmation mode (account daily loss caps, 0.8.05): when the
-        account's day P&L is past the soft cap, the composite bar rises to
-        +10 with a 10-close hold and no MODERATE / confirm-first path.
-        The bar is enforced regardless of the configured gate mode: a
-        daily/intraday/"and" gate ignores min_composite/min_hold_bars,
-        so in confirmation mode the evaluation is forced to composite
-        mode (CodeRabbit PR #126). `confirmation_mode=None` reads the
-        live account state (so the gate watch and pending-confirmation
-        re-checks pick it up automatically); pass True/False explicitly
-        only in tests.
+        Confirmation mode (account daily loss caps, 0.8.05; user-confirm
+        path, 0.8.08): when the account's day P&L is past the soft cap,
+        the composite bar rises to +10 with a 10-close hold for
+        unattended entry — a STRONG score below it (or the full score
+        with the hold unmet) pauses for user confirmation instead of
+        blocking. The bar is enforced regardless of the configured gate
+        mode: a daily/intraday/"and" gate ignores min_composite/
+        min_hold_bars, so in confirmation mode the evaluation is forced
+        to composite mode (CodeRabbit PR #126). `confirmation_mode=None`
+        reads the live account state (so the gate watch and
+        pending-confirmation re-checks pick it up automatically); pass
+        True/False explicitly only in tests.
         """
         from services.entry_check_service import evaluate_gate
 
@@ -1257,7 +1276,7 @@ class ORBEngine(GateWatchMixin):
         if gate["passed"]:
             self.debug.emit("INFO", f"Technicals gate passed [{gate.get('mode', 'daily')}] — "
                                     f"{gate['summary']} ({detail})"
-                                    + (" — MODERATE, routing through confirm-first" if gate.get("needs_confirm") else ""))
+                                    + (" — routing through confirm-first" if gate.get("needs_confirm") else ""))
             return True, bool(gate.get("needs_confirm")), gate
 
         if notify:
@@ -1402,11 +1421,17 @@ class ORBEngine(GateWatchMixin):
         if (account_risk.mode(self.paper) == account_risk.CONFIRMATION
                 and not _gate_checked
                 and self.profile_key != "MUSE_REVERSAL"):
-            gate_ok, _, _conf_gate = self._check_technicals_gate(
+            gate_ok, _conf_needs_confirm, _conf_gate = self._check_technicals_gate(
                 direction, trigger_price, [], mode="composite", notify=True)
             if not gate_ok:
                 return
             gate_snapshot = _conf_gate
+            # Confirmation-mode STRONG-below-10 (or full score with the
+            # hold unmet) must pause for the user, not enter directly —
+            # this re-check runs when the gate never ran above (disabled
+            # gate, or a watch that confirmed before the soft cap), so
+            # carry its needs_confirm into the pause decision (0.8.08).
+            gate_needs_confirm = bool(_conf_needs_confirm)
 
         # VWAP soft confirmation (log only — does not block entry)
         if self.session_vwap is not None:
@@ -2333,7 +2358,10 @@ class ORBEngine(GateWatchMixin):
         confidence, breakdown = self._compute_confidence(direction, trigger_price)
         entry_estimate = contract["ask"]
         hard_stop, tp1, tp2 = compute_exit_levels(entry_estimate, effective_profile)
-        expires_at = datetime.now(ET) + timedelta(minutes=PENDING_CONFIRMATION_TTL_MIN)
+        # 0.8.08: no timer expiry (see PENDING_CONFIRMATION_NO_EXPIRY).
+        # The wait ends only on user Approve/Skip, price rejection back
+        # into ORB range, or session end.
+        expires_at = PENDING_CONFIRMATION_NO_EXPIRY
 
         payload = {
             "strategy_id":          self.strategy_id,
@@ -2407,12 +2435,15 @@ class ORBEngine(GateWatchMixin):
         }
         if require_confirm:
             # MODERATE path only (not the confirm_entry opt-in, not a ticker
-            # conflict): this confirmation may auto-enter — the gate is
-            # re-checked on each 1-min close while it is pending, and on
-            # expiry with no user input the watch is re-armed instead of
-            # discarding the setup (2026-11-12 confirm-first auto-enter spec).
-            # _watch_deadline is the confirmed watch's (expires_at,
-            # expiry_reason), preserved across the re-arm.
+            # conflict) — and, since 0.8.08, the confirmation-mode
+            # STRONG-below-10 path: this confirmation may auto-enter — the
+            # gate is re-checked on each 1-min close while it is pending,
+            # and it auto-enters once the gate reaches the full bar
+            # (STRONG in normal mode, +10 + 10 closes in confirmation
+            # mode). There is no expiry anymore (0.8.08): the wait ends
+            # only on user Approve/Skip, price rejection into ORB range,
+            # or session end. _watch_deadline is the confirmed watch's
+            # (expires_at, expiry_reason), kept for the record.
             self._pending_confirmation["_auto_enter"] = True
             self._pending_confirmation["_watch_deadline"] = watch_deadline
 
@@ -2421,7 +2452,7 @@ class ORBEngine(GateWatchMixin):
 
         self.debug.emit("INFO",
             f"Entry paused for confirmation — {direction} {contract['symbol']} "
-            f"confidence={confidence:.0f} expires in {PENDING_CONFIRMATION_TTL_MIN}m"
+            f"confidence={confidence:.0f} — no expiry, waits for your response or a price rejection"
             + (" (ticker conflict)" if conflict_context else ""))
         self.notifier.notify_confirm_entry(
             ticker=self.ticker,
@@ -2430,7 +2461,7 @@ class ORBEngine(GateWatchMixin):
             confidence=confidence,
             contract=contract,
             pending_id=row["id"],
-            expires_in_min=PENDING_CONFIRMATION_TTL_MIN,
+            expires_in_min=None,
             paper_mode=self.paper,
             conflict_context=conflict_context,
         )
@@ -2440,10 +2471,10 @@ class ORBEngine(GateWatchMixin):
         Execute a paused entry. Caller must hold _tick_lock.
 
         `status` is the terminal pending-confirmation status: APPROVED for a
-        user tap, AUTO_ENTERED for the auto-enter paths (the gate strengthened
-        to STRONG while waiting / after an unanswered expiry). `overrides` is
-        the user-edited qty/stop/floor from the confirm card, or None for an
-        auto-enter (no user edits exist there).
+        user tap, AUTO_ENTERED for the auto-enter paths (the gate reached
+        the full bar while waiting). `overrides` is the user-edited
+        qty/stop/floor from the confirm card, or None for an auto-enter
+        (no user edits exist there).
         """
         contract          = pc["_contract"]
         qty               = pc["_qty"]
@@ -2548,7 +2579,7 @@ class ORBEngine(GateWatchMixin):
                     f"Approve requested for pending {pending_id} but no matching "
                     "confirmation is open — already resolved or expired")
                 return {"status": "error", "message": "No matching pending confirmation"}
-            if datetime.now(ET) > datetime.fromisoformat(pc["expires_at"]):
+            if _pending_expired(pc):
                 self.debug.emit("WARN",
                     f"Approve requested for {pc['direction']} {pc['contract_symbol']} "
                     "but the confirmation had already expired")
@@ -2568,8 +2599,8 @@ class ORBEngine(GateWatchMixin):
         pc = self._pending_confirmation
         if not pc or not pc.get("_auto_enter"):
             return False
-        if datetime.now(ET) > datetime.fromisoformat(pc["expires_at"]):
-            return False  # too late — the sweep owns expiry now
+        if _pending_expired(pc):
+            return False  # expired — the sweep owns expiry now
         # R7: a ticker conflict arising during the confirmation window must
         # block unattended entry. Leave the row open for the user — the
         # expiry sweep owns the expiry (spec §6: conflict pauses die on
@@ -2605,73 +2636,38 @@ class ORBEngine(GateWatchMixin):
         Called by the periodic sweep (pg_cron → POST /pending-confirmations/sweep).
         Returns True if a stale confirmation was found and expired.
 
-        A MODERATE confirmation that lapses with no user input is NOT a decline:
-        the setup lives — the gate watch is re-armed (same direction, level and
-        deadline) and the entry proceeds automatically if the gate reaches STRONG
-        (2026-11-12 confirm-first auto-enter spec). A user Skip, a confirm_entry
-        opt-in pause, or a ticker-conflict pause still dies on expiry.
+        0.8.08: there is no timer expiry anymore — a pending confirmation
+        waits until the user approves/skips, the price rejects back into
+        ORB range (checked per-bar in _on_bar_pending_confirmation), or
+        the session ends. This sweep is only the session-end safety net:
+        it expires a confirmation still open after the 4:00 PM ET close
+        (or one created on a prior day), so a stale PENDING row never
+        survives overnight. A user Skip still kills the wait immediately,
+        no re-arm — there is no expiry to re-arm from.
         """
         with self._tick_lock:
             pc = self._pending_confirmation
             if not pc:
                 return False
-            if datetime.now(ET) <= datetime.fromisoformat(pc["expires_at"]):
+            now = datetime.now(ET)
+            created = pc.get("created_at")
+            try:
+                created_dt = datetime.fromisoformat(created) if created else now
+            except (TypeError, ValueError):
+                created_dt = now
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=ET)
+            created_et = created_dt.astimezone(ET)
+            session_ended = (
+                now.date() > created_et.date()
+                or (now.date() == created_et.date() and now.hour >= 16)
+            )
+            if not session_ended:
                 return False
-            if (pc.get("_auto_enter") and self.config.get("active", True)
-                    and not self._session_halted and not self.trade_taken):
-                deadline = pc.get("_watch_deadline")
-                # R8: attempt the re-arm first — EXPIRED_REARMED must mean a
-                # watch actually started, not merely an attempted one.
-                rearmed = self._rearm_gate_watch(pc, deadline)
-                if rearmed:
-                    self.debug.emit("WARN",
-                        f"Confirmation expired unanswered — re-arming watch — "
-                        f"{pc['direction']} {pc['contract_symbol']}")
-                    self._resolve_pending("EXPIRED_REARMED")
-                else:
-                    self.debug.emit("WARN",
-                        f"Confirmation expired unanswered — watch deadline passed, "
-                        f"no re-arm — {pc['direction']} {pc['contract_symbol']}")
-                    self._resolve_pending("EXPIRED")
-                return True
             self.debug.emit("WARN",
-                f"Confirmation expired unanswered — {pc['direction']} {pc['contract_symbol']}")
+                f"Confirmation expired at session end — {pc['direction']} {pc['contract_symbol']}")
             self._resolve_pending("EXPIRED")
             return True
-
-    def _rearm_gate_watch(self, pc: dict, deadline) -> bool:
-        """
-        Re-arm the gate watch after a MODERATE confirmation expired with no
-        user input. Caller must hold _tick_lock. Silent (no second prompt):
-        the watch keeps the original deadline when one was captured, and is
-        marked auto_enter so a MODERATE re-check keeps watching instead of
-        pausing again — only STRONG enters, after the 2-close confirmation.
-
-        Returns True when a watch actually started (R8: the sweep resolves
-        EXPIRED_REARMED only then, EXPIRED when the deadline already passed).
-        """
-        gate = pc.get("_gate_snapshot") or {
-            "mode": "composite", "matched": 4, "total": 14,
-            "summary": "MODERATE — expired unanswered, watching for STRONG",
-            "composite": {"tier": "MODERATE"},
-        }
-        expires_at, expiry_reason = deadline or (None, None)
-        started = self._start_gate_watch(pc["direction"], pc.get("trigger_price"), gate,
-                                         gate.get("mode", "composite"),
-                                         expires_at=expires_at, expiry_reason=expiry_reason,
-                                         silent=True)
-        if not started:
-            self.debug.emit("WARN", "Could not re-arm gate watch — deadline already passed")
-            return False
-        w = self._gate_watch
-        if w:
-            w["auto_enter"] = True
-            # R9: persist the flag so a backend restart restores the watch
-            # even when technicals_gate.watch is off (migration
-            # 20261112_orb_gate_watches_auto_enter adds the column; without
-            # it the update logs an error and the in-memory watch still runs).
-            self._persist_gate_watch(w, {"auto_enter": True})
-        return True
 
     def _resolve_pending(self, status: str):
         """
@@ -2693,11 +2689,10 @@ class ORBEngine(GateWatchMixin):
         })
         self._pending_confirmation = None
         self._pending_last_price = None
-        if status != "EXPIRED_REARMED":
-            # The 2-close STRONG streak survives the expiry → re-arm handoff so
-            # a confirming close isn't lost to the sweep; every other terminal
-            # state starts the next setup at zero.
-            self._reset_auto_enter_streak()
+        # Every terminal state starts the next setup at zero (0.8.08: the
+        # EXPIRED_REARMED / re-arm path is gone with the TTL — there is no
+        # expiry to re-arm from, so no streak survives a resolve).
+        self._reset_auto_enter_streak()
 
     def _beyond_breakout_level(self, direction: str, close: float) -> bool:
         """True when the bar closed on the trade's side of the ORB level."""

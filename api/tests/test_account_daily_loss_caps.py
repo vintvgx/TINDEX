@@ -124,11 +124,14 @@ class _SyncExecutor:
         return _F()
 
 
-def test_confirmation_blocks_plus7_passes_plus11(market, monkeypatch):
+def test_confirmation_plus7_pauses_for_user_plus11_enters(market, monkeypatch):
+    # 0.8.08: a +7 STRONG in confirmation mode no longer fails outright —
+    # it passes with needs_confirm (the user can approve it, and the
+    # pending re-check auto-enters at +10). +11 still enters unattended.
     _fake_composite(monkeypatch, "STRONG", 7)
     gate = ecs.evaluate_gate("SPY", "CALL", [], 770.0, vwap=769.0, orh=769.0, orl=760.0,
                              mode="composite", min_composite=10)
-    assert not gate["passed"] and not gate["needs_confirm"]
+    assert gate["passed"] and gate["needs_confirm"]
     _fake_composite(monkeypatch, "STRONG", 11)
     gate = ecs.evaluate_gate("SPY", "CALL", [], 770.0, vwap=769.0, orh=769.0, orl=760.0,
                              mode="composite", min_composite=10)
@@ -146,23 +149,28 @@ def test_confirmation_has_no_moderate_path(market, monkeypatch):
 
 
 def test_confirmation_hold_needs_ten_closes_beyond_level(market, monkeypatch):
+    # 0.8.08: the hold gates auto-entry, not the pause. +11 with the hold
+    # met enters unattended; with the hold unmet (9 closes, or one close
+    # back across the level) it still passes — with needs_confirm, so the
+    # user can approve and the pending re-check auto-enters once the hold
+    # completes. No bar data at all still fails closed.
     _fake_composite(monkeypatch, "STRONG", 11)
     base = dict(vwap=757.0, orh=ORH, orl=ORL, mode="composite",
                 min_composite=10, min_hold_bars=10)
     # PUT: ten consecutive 1-min closes below ORL.
     ten_below = [(i, 757.0 - i * 0.1) for i in range(10)]
     ok = ecs.evaluate_gate("SPY", "PUT", [], 757.0, intraday_closes=ten_below, **base)
-    assert ok["passed"]
-    # Nine closes is not a hold.
+    assert ok["passed"] and not ok["needs_confirm"]
+    # Nine closes is not a hold — pauses for the user instead of failing.
     nine = ecs.evaluate_gate("SPY", "PUT", [], 757.0, intraday_closes=ten_below[:9], **base)
-    assert not nine["passed"]
-    # One close back above ORL breaks the hold.
+    assert nine["passed"] and nine["needs_confirm"]
+    # One close back above ORL breaks the hold — same pause.
     broken = ten_below[:5] + [(5, 759.0)] + ten_below[6:]
     bad = ecs.evaluate_gate("SPY", "PUT", [], 757.0, intraday_closes=broken, **base)
-    assert not bad["passed"]
+    assert bad["passed"] and bad["needs_confirm"]
     # No bar data at all fails closed.
     none = ecs.evaluate_gate("SPY", "PUT", [], 757.0, intraday_closes=None, **base)
-    assert not none["passed"]
+    assert not none["passed"] and not none["needs_confirm"]
 
 
 # ── engine wiring ────────────────────────────────────────────────────────────
@@ -246,14 +254,16 @@ def _disabled_gate_engine():
 def test_disabled_gate_confirmation_blocks_entry(monkeypatch):
     # The technicals gate is disabled, so it never runs — but in
     # confirmation mode _enter_trade enforces the +10 bar itself.
-    # A +7 composite must not reach contract selection.
+    # A +5 composite (below STRONG) must not reach contract selection.
+    # (0.8.08: a +7 STRONG now pauses for the user instead of blocking,
+    # so the below-STRONG score is the realistic blocked case.)
     eng = _disabled_gate_engine()
     select = MagicMock(return_value=None)
     monkeypatch.setattr(oe, "select_contract", select)
 
     def fake_gate(*a, **k):
         return {"passed": False, "needs_confirm": False, "mode": "composite",
-                "summary": "composite +7/14 STRONG — confirmation mode needs ≥+10",
+                "summary": "composite +5/14 MODERATE — confirmation mode needs ≥+10",
                 "results": []}
     monkeypatch.setattr(ecs, "evaluate_gate", fake_gate)
     monkeypatch.setattr(oe, "_GATE_EXECUTOR", _SyncExecutor())
