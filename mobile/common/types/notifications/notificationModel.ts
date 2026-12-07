@@ -62,6 +62,17 @@ export interface NotificationPreferences {
   flow_signals: boolean;
   /** A push every time Muse (the external AI assistant) creates or removes something in the app. */
   muse_activity: boolean;
+  /**
+   * Notification tiers (0.8.09). GENERAL covers session/gate/retest/
+   * level/capital/stream alerts; INFO covers reviews, digests, theses
+   * and other non-trading updates. Either can be turned off in the
+   * Notifications tab. CRITICAL (buys, sells, stops, profit,
+   * confirmation prompts) has no key — it can never be turned off, and
+   * the backend ignores any "critical": false value. Missing keys
+   * default to on.
+   */
+  general: boolean;
+  info: boolean;
 //   market_news: boolean;
 //   price_alerts: boolean;
 //   daily_summary: boolean;

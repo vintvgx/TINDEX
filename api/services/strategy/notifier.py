@@ -882,15 +882,23 @@ class StrategyNotifier:
         max_attempts = TIER_MAX_ATTEMPTS.get(tier, 1)
         last_error: str | None = None
         for attempt in range(1, max_attempts + 1):
-            tokens = self._fetch_tokens(pref_key, user_ids)
-            if not tokens:
-                last_error = "no push tokens (fetch failed or none enabled)"
+            try:
+                tokens = self._fetch_tokens(pref_key, user_ids, tier)
+            except Exception as e:
+                last_error = f"token fetch failed: {e}"
                 logger.warning("[StrategyNotifier] %s attempt %d/%d (tier=%s): %s",
                                event_type, attempt, max_attempts, tier, last_error)
                 self._record_delivery(event_type, tier, title, data, "failed", last_error, attempt)
                 if attempt < max_attempts:
                     time.sleep(TIER_RETRY_BACKOFF_S[attempt - 1])
                 continue
+            if not tokens:
+                # No eligible recipients — the user opted this tier out, or
+                # no tokens are registered. Not a failure: no retry, no
+                # failed-delivery record, no ERROR.
+                logger.info("[StrategyNotifier] %s skipped (tier=%s): no eligible tokens",
+                            event_type, tier)
+                return
             message = {"title": title, "body": body, "data": data, "sound": "default"}
             if interruption_level:
                 # iOS interruption level (Expo push field). "passive" lands in
@@ -957,34 +965,41 @@ class StrategyNotifier:
             logger.warning("[StrategyNotifier] delivery log insert failed (non-fatal): %s", e)
 
     def _fetch_tokens(self, pref_key: str | None = None,
-                      user_ids: list[str] | None = None) -> list[str]:
+                      user_ids: list[str] | None = None,
+                      tier: str = TIER_INFO) -> list[str]:
         """Return enabled Expo push tokens from user_profiles — every user's,
         or only `user_ids`' when given. `pref_key`, if given, additionally
         requires notification_preferences[pref_key] to be truthy (defaults to
-        True — an unset key doesn't opt a user out)."""
+        True — an unset key doesn't opt a user out).
+
+        Tier gate (0.8.09): GENERAL notifications require
+        notification_preferences["general"] (defaults True) and INFO
+        requires notification_preferences["info"] (defaults True) — the
+        user can turn those tiers off in the app's notification settings.
+        CRITICAL is NEVER gated: it is sent regardless of any preference,
+        even if a "critical": false value were somehow present — buys,
+        sells, stops, profit and confirmation prompts must always land."""
         if user_ids is not None and not user_ids:
             return []
-        try:
-            q = (
-                self._sb.table("user_profiles")
-                .select("expo_push_token, notification_preferences")
-                .neq("expo_push_token", "null")
-                .neq("expo_push_token", "")
-            )
-            if user_ids is not None:
-                q = q.in_("id", list(user_ids))
-            res = q.execute()
-            tokens = []
-            for row in (res.data or []):
-                prefs = row.get("notification_preferences") or {}
-                if not prefs.get("enabled", True):
-                    continue
-                if pref_key and not prefs.get(pref_key, True):
-                    continue
-                tok = row.get("expo_push_token")
-                if tok:
-                    tokens.append(tok)
-            return tokens
-        except Exception as e:
-            logger.warning("[StrategyNotifier] token fetch failed: %s", e)
-            return []
+        q = (
+            self._sb.table("user_profiles")
+            .select("expo_push_token, notification_preferences")
+            .neq("expo_push_token", "null")
+            .neq("expo_push_token", "")
+        )
+        if user_ids is not None:
+            q = q.in_("id", list(user_ids))
+        res = q.execute()
+        tokens = []
+        for row in (res.data or []):
+            prefs = row.get("notification_preferences") or {}
+            if not prefs.get("enabled", True):
+                continue
+            if pref_key and not prefs.get(pref_key, True):
+                continue
+            if tier != TIER_CRITICAL and not prefs.get(tier, True):
+                continue
+            tok = row.get("expo_push_token")
+            if tok:
+                tokens.append(tok)
+        return tokens

@@ -41,12 +41,20 @@ const NotificationsScreen = () => {
   // Muse activity (levels/watchlist/alerts/notes Muse creates or removes).
   const [museActivityEnabled, setMuseActivityEnabled] = useState(true);
   const [musePrefLoading, setMusePrefLoading] = useState(false);
+  // Notification tiers (0.8.09): GENERAL and INFO can be turned off;
+  // CRITICAL is always on and has no toggle.
+  const [generalEnabled, setGeneralEnabled] = useState(true);
+  const [generalPrefLoading, setGeneralPrefLoading] = useState(false);
+  const [infoEnabled, setInfoEnabled] = useState(true);
+  const [infoPrefLoading, setInfoPrefLoading] = useState(false);
 
   useEffect(() => {
     if (!user?.id) return;
     NotificationService.getNotificationPreferences(user.id).then(prefs => {
       if (prefs && prefs.flow_signals === false) setFlowSignalsEnabled(false);
       if (prefs && prefs.muse_activity === false) setMuseActivityEnabled(false);
+      if (prefs && prefs.general === false) setGeneralEnabled(false);
+      if (prefs && prefs.info === false) setInfoEnabled(false);
     });
   }, [user?.id]);
 
@@ -73,6 +81,32 @@ const NotificationsScreen = () => {
       setMuseActivityEnabled(!next); // revert on failure
     } finally {
       setMusePrefLoading(false);
+    }
+  };
+
+  const handleToggleGeneral = async (next: boolean) => {
+    setGeneralEnabled(next); // optimistic
+    if (!user?.id) return;
+    setGeneralPrefLoading(true);
+    try {
+      await NotificationService.updateNotificationPreferences(user.id, { general: next });
+    } catch {
+      setGeneralEnabled(!next); // revert on failure
+    } finally {
+      setGeneralPrefLoading(false);
+    }
+  };
+
+  const handleToggleInfo = async (next: boolean) => {
+    setInfoEnabled(next); // optimistic
+    if (!user?.id) return;
+    setInfoPrefLoading(true);
+    try {
+      await NotificationService.updateNotificationPreferences(user.id, { info: next });
+    } catch {
+      setInfoEnabled(!next); // revert on failure
+    } finally {
+      setInfoPrefLoading(false);
     }
   };
 
@@ -368,6 +402,82 @@ const NotificationsScreen = () => {
           onValueChange={handleToggleMuseActivity}
           disabled={musePrefLoading}
           thumbColor={museActivityEnabled ? '#FF9500' : '#ccc'}
+          trackColor={{ true: '#FF950055', false: colors.border }}
+        />
+      </View>
+
+      {/* Notification tiers (0.8.09): CRITICAL is always on and locked;
+          GENERAL and INFO can be turned off. */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingHorizontal: 24,
+          paddingVertical: 14,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.separator,
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: colors.text, fontSize: 15, fontWeight: '600' }}>Critical</Text>
+          <Text style={{ color: colors.textSecondary, fontSize: 12, marginTop: 2 }}>
+            Buys, sells, stops, profit and confirmation prompts — always on
+          </Text>
+        </View>
+        <Switch
+          value
+          disabled
+          thumbColor="#FF9500"
+          trackColor={{ true: '#FF950055', false: colors.border }}
+        />
+      </View>
+
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingHorizontal: 24,
+          paddingVertical: 14,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.separator,
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: colors.text, fontSize: 15, fontWeight: '600' }}>General</Text>
+          <Text style={{ color: colors.textSecondary, fontSize: 12, marginTop: 2 }}>
+            Session, gate, retest and level updates
+          </Text>
+        </View>
+        <Switch
+          value={generalEnabled}
+          onValueChange={handleToggleGeneral}
+          disabled={generalPrefLoading}
+          thumbColor={generalEnabled ? '#FF9500' : '#ccc'}
+          trackColor={{ true: '#FF950055', false: colors.border }}
+        />
+      </View>
+
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingHorizontal: 24,
+          paddingVertical: 14,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.separator,
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: colors.text, fontSize: 15, fontWeight: '600' }}>Info</Text>
+          <Text style={{ color: colors.textSecondary, fontSize: 12, marginTop: 2 }}>
+            Daily reviews, market digests and other updates
+          </Text>
+        </View>
+        <Switch
+          value={infoEnabled}
+          onValueChange={handleToggleInfo}
+          disabled={infoPrefLoading}
+          thumbColor={infoEnabled ? '#FF9500' : '#ccc'}
           trackColor={{ true: '#FF950055', false: colors.border }}
         />
       </View>

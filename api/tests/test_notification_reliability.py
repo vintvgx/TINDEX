@@ -20,6 +20,11 @@ and _fetch_tokens returned [] silently on failure. This change:
    (best-effort — a missing table never breaks delivery).
 4. notify_exit is decoupled from the log write in _finalize_exit.
 5. A trade-closed summary (total + leg count) is sent on the final leg.
+6. Tier preference gating (0.8.09 follow-up): GENERAL requires
+   notification_preferences["general"] and INFO requires ["info"]
+   (both default on); CRITICAL is never gated — even a
+   "critical": false value is ignored. An opt-out is a skip, not a
+   failure: no retry, no failed-delivery record, no ERROR log.
 """
 import os
 import sys
@@ -423,3 +428,57 @@ def test_notify_still_sent_when_log_exit_raises():
     eng.logger.log_exit = MagicMock(side_effect=Exception("supabase down"))
     _finalize(eng, "TP1", qty_closed=1, closing_all=False, exit_premium=1.65)
     eng.notifier.notify_exit.assert_called_once()
+
+
+# ── Tier preference gating ──────────────────────────────────────────────────
+
+def _tokens_with_prefs(prefs):
+    return [{"expo_push_token": "ExponentPushToken[test]",
+             "notification_preferences": prefs}]
+
+
+def test_general_opt_out_blocks_general_but_not_critical():
+    fake = _FakeSupabase(tokens=_tokens_with_prefs({"general": False}))
+    n = _notifier(fake)
+    assert n._fetch_tokens(tier=notifier_mod.TIER_GENERAL) == []
+    assert n._fetch_tokens(tier=notifier_mod.TIER_INFO) == ["ExponentPushToken[test]"]
+    assert n._fetch_tokens(tier=notifier_mod.TIER_CRITICAL) == ["ExponentPushToken[test]"]
+
+
+def test_info_opt_out_blocks_info_but_not_critical_or_general():
+    fake = _FakeSupabase(tokens=_tokens_with_prefs({"info": False}))
+    n = _notifier(fake)
+    assert n._fetch_tokens(tier=notifier_mod.TIER_INFO) == []
+    assert n._fetch_tokens(tier=notifier_mod.TIER_GENERAL) == ["ExponentPushToken[test]"]
+    assert n._fetch_tokens(tier=notifier_mod.TIER_CRITICAL) == ["ExponentPushToken[test]"]
+
+
+def test_critical_false_preference_is_ignored():
+    """CRITICAL can never be turned off — even an explicit
+    "critical": false value is ignored and the push still goes out."""
+    fake = _FakeSupabase(tokens=_tokens_with_prefs(
+        {"critical": False, "general": False, "info": False}))
+    n = _notifier(fake)
+    assert n._fetch_tokens(tier=notifier_mod.TIER_CRITICAL) == ["ExponentPushToken[test]"]
+    assert n._fetch_tokens(tier=notifier_mod.TIER_GENERAL) == []
+    assert n._fetch_tokens(tier=notifier_mod.TIER_INFO) == []
+
+
+def test_opt_out_is_a_skip_not_a_failure(monkeypatch, caplog):
+    """An opted-out tier must not retry, record a failed delivery, or
+    log an ERROR — it is a deliberate skip. CRITICAL to the same user
+    still delivers."""
+    fake = _FakeSupabase(tokens=_tokens_with_prefs({"general": False}))
+    n = _notifier(fake)
+    post = _FailingPost(fail_times=0)
+    monkeypatch.setattr(notifier_mod.requests, "post", post)
+    with caplog.at_level("ERROR", logger="services.strategy.notifier"):
+        n._send_all("T", "B", {}, tier=notifier_mod.TIER_GENERAL,
+                    event_type="session_armed")
+    assert post.calls == 0
+    assert fake.inserts == []
+    assert "FAILED after" not in caplog.text
+    n._send_all("T", "B", {"strategy_id": "s1"},
+                tier=notifier_mod.TIER_CRITICAL, event_type="trade_exit")
+    assert post.calls == 1
+    assert [r["status"] for r in fake.inserts] == ["sent"]
