@@ -17,6 +17,22 @@ engine events fire simultaneously. Priority tiers:
 
 Within the same tier, notifications are delivered in chronological order
 (FIFO). The worker thread is a daemon so it stops cleanly on shutdown.
+
+Delivery tiers (0.8.09) — Kareem's hierarchy. The priority above only
+orders on-device delivery; the tier drives retry and delivery-logging
+policy, because some alerts must always land and others are just
+informational:
+
+  CRITICAL — buys, sells, losses, profit, confirmation prompts
+             (trade entry, any trade-exit leg, confirm-entry prompt,
+             trade-closed summary). Retried until delivered; every
+             attempt is logged to notification_deliveries.
+  GENERAL  — operational but not money-moving (session armed, gate
+             watches, retest, no contract, blocked entries, stream
+             failure, level/price alerts, capital, SL grace, timer,
+             expiry, re-entry, position recovered). One retry.
+  INFO     — best-effort (reviews, digests, theses, Muse changes,
+             zone alerts, brief events, test pushes). Single attempt.
 """
 
 import re
@@ -35,6 +51,17 @@ P_TRADE_ENTRY  = 1
 P_OPERATIONAL  = 2
 P_MARKET       = 3
 P_INFO         = 4
+
+# Delivery tiers (0.8.09) — see module docstring. Tier drives retry and
+# delivery-logging policy; the P_* constants above drive on-device order.
+TIER_CRITICAL = "critical"
+TIER_GENERAL  = "general"
+TIER_INFO     = "info"
+
+# Max send attempts per tier (1 = single attempt, no retry).
+TIER_MAX_ATTEMPTS = {TIER_CRITICAL: 3, TIER_GENERAL: 2, TIER_INFO: 1}
+# Backoff (seconds) between attempts: attempt 1→2, then 2→3.
+TIER_RETRY_BACKOFF_S = (2.0, 10.0)
 
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
 
@@ -125,6 +152,7 @@ class StrategyNotifier:
             body=f"{direction} qty={qty} @ ${entry_premium:.2f} — stop-loss monitoring resumed after restart.",
             data={"screen": "position", "symbol": contract_symbol, "paper_mode": paper_mode},
             priority=P_TRADE_ENTRY,
+            tier=TIER_GENERAL, event_type="position_recovered",
         )
 
     def notify_start(self, provider: str):
@@ -134,6 +162,7 @@ class StrategyNotifier:
             body=f"Monitoring active via {provider.upper()} streaming.",
             data={"screen": "tradelog"},
             priority=P_INFO,
+            tier=TIER_INFO, event_type="service_start",
         )
 
     def notify_session_armed(self, ticker: str, orh: float, orl: float, profile_key: str):
@@ -144,6 +173,7 @@ class StrategyNotifier:
             body=f"ORH ${orh:.2f}  ORL ${orl:.2f}  Range ${orb_range:.2f}",
             data={"screen": "strategy"},
             priority=P_INFO,
+            tier=TIER_GENERAL, event_type="session_armed",
         )
 
     def notify_retest_watching(self, ticker: str, direction: str, level: float,
@@ -158,6 +188,7 @@ class StrategyNotifier:
             data={"screen": "strategy", "type": "retest_watching", "ticker": ticker,
                   "profile": profile_key, "level": level},
             priority=P_MARKET,
+            tier=TIER_GENERAL, event_type="retest_watching",
         )
 
     def notify_no_contract(self, ticker: str):
@@ -167,6 +198,7 @@ class StrategyNotifier:
             body="No suitable contract found for this breakout. Skipping entry.",
             data={"screen": "tradelog"},
             priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="no_contract",
         )
 
     def notify_entry_blocked_technicals(self, ticker: str, strategy_label: str,
@@ -178,6 +210,7 @@ class StrategyNotifier:
             body=f"{strategy_label}: {summary}",
             data={"screen": "strategy"},
             priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="entry_blocked_technicals",
         )
 
     def notify_gate_watch_started(self, ticker: str, strategy_label: str, direction: str,
@@ -192,7 +225,8 @@ class StrategyNotifier:
             title = f"{ticker} {direction} blocked — watching"
             body = (f"{strategy_label}: {summary}. Re-checking each minute until "
                     f"{expires_at:%-I:%M} ET; enters if the gate passes.")
-        self._dispatch(title=title, body=body, data={"screen": "strategy"}, priority=P_OPERATIONAL)
+        self._dispatch(title=title, body=body, data={"screen": "strategy"}, priority=P_OPERATIONAL,
+                       tier=TIER_GENERAL, event_type="gate_watch_started")
 
     def notify_gate_watch_confirmed(self, ticker: str, strategy_label: str, direction: str,
                                     score: str, confirm_first: bool, kind: str = "breakout"):
@@ -204,6 +238,7 @@ class StrategyNotifier:
                   + (" — confirm-first, you'll be asked to approve." if confirm_first else ".")),
             data={"screen": "strategy"},
             priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="gate_watch_confirmed",
         )
 
     def notify_gate_watch_ended(self, ticker: str, strategy_label: str, direction: str, reason: str,
@@ -213,6 +248,7 @@ class StrategyNotifier:
             body=f"{strategy_label}: {reason}. No longer tracking this signal.",
             data={"screen": "strategy"},
             priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="gate_watch_ended",
         )
 
     def notify_insufficient_capital(self, ticker: str, required: float, available: float):
@@ -225,6 +261,7 @@ class StrategyNotifier:
             ),
             data={"screen": "tradelog"},
             priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="insufficient_capital",
         )
 
     def notify_entry(
@@ -257,6 +294,7 @@ class StrategyNotifier:
                 "paper_mode":  paper_mode,
             },
             priority=P_TRADE_ENTRY,
+            tier=TIER_CRITICAL, event_type="trade_entry",
         )
 
     def notify_exit(
@@ -333,6 +371,47 @@ class StrategyNotifier:
                 "pnl":          round(pnl, 2),
             },
             priority=P_TRADE_EXIT,
+            tier=TIER_CRITICAL, event_type="trade_exit",
+        )
+
+    def notify_trade_closed(
+        self,
+        ticker: str,
+        contract_symbol: str,
+        total_pnl: float,
+        leg_count: int,
+        profile_key: str,
+        paper_mode: bool = True,
+        strategy_id: str | None = None,
+        trade_id: str | None = None,
+    ):
+        """The final leg closed the trade — one CRITICAL summary with the
+        trade total, in addition to that leg's own notify_exit. Added
+        0.8.09 after the Dec 7 SPY 720P trade: the entry, TP1, CASCADE and
+        first trail notifications were all dropped, so the only push Kareem
+        saw was the final leg (+$10) while the trade had actually made
+        +$116. A close summary means a single missed leg can never hide
+        the trade total again."""
+        tag   = _account_tag(paper_mode)
+        sign  = "+" if total_pnl >= 0 else ""
+        emoji = "✅" if total_pnl >= 0 else "🛑"
+        leg_word = "leg" if leg_count == 1 else "legs"
+        readable = _fmt_contract(contract_symbol)
+        self._dispatch(
+            title=f"{emoji} [{tag}] {readable} closed — total {sign}${total_pnl:,.2f} ({leg_count} {leg_word})  [{profile_key}]",
+            body=f"Trade closed. Total P&L {sign}${total_pnl:,.2f} across {leg_count} exit {leg_word}.",
+            data={
+                "screen":      "tradelog",
+                "symbol":      contract_symbol,
+                "type":        "trade_closed",
+                "paper_mode":  paper_mode,
+                "strategy_id": strategy_id,
+                "trade_id":    trade_id,
+                "total_pnl":   round(total_pnl, 2),
+                "leg_count":   leg_count,
+            },
+            priority=P_TRADE_EXIT,
+            tier=TIER_CRITICAL, event_type="trade_closed",
         )
 
     def notify_sl_grace_started(
@@ -365,6 +444,7 @@ class StrategyNotifier:
                 "paper_mode":  paper_mode,
             },
             priority=P_TRADE_EXIT,
+            tier=TIER_GENERAL, event_type="sl_grace_started",
         )
 
     def notify_timer_update(
@@ -396,6 +476,7 @@ class StrategyNotifier:
                 "paper_mode": paper_mode,
             },
             priority=P_MARKET,
+            tier=TIER_GENERAL, event_type="timer_update",
         )
 
     def notify_expiry_reminder(self, contract_symbol: str, days_to_expiry: int,
@@ -421,6 +502,7 @@ class StrategyNotifier:
             data={"screen": "position", "symbol": contract_symbol, "type": "expiry_reminder",
                   "paper_mode": paper_mode},
             priority=P_MARKET,
+            tier=TIER_GENERAL, event_type="expiry_reminder",
         )
 
     def notify_stream_failed(self, ticker: str, contract_symbol: str):
@@ -430,6 +512,7 @@ class StrategyNotifier:
             body="Could not stream real-time quotes. Trade skipped to avoid blind entry.",
             data={"screen": "tradelog", "symbol": contract_symbol},
             priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="stream_failed",
         )
 
     def notify_re_entry(
@@ -457,6 +540,7 @@ class StrategyNotifier:
                 "paper_mode": paper_mode,
             },
             priority=P_TRADE_ENTRY,
+            tier=TIER_GENERAL, event_type="re_entry",
         )
 
     def notify_confirm_entry(
@@ -515,6 +599,7 @@ class StrategyNotifier:
                 "paper_mode": paper_mode,
             },
             priority=P_TRADE_ENTRY,
+            tier=TIER_CRITICAL, event_type="confirm_entry",
         )
 
     def notify_level_confirmed(self, ticker: str, direction: str, level_low: float,
@@ -559,6 +644,7 @@ class StrategyNotifier:
                 "zone_type": zone_type,
             },
             priority=P_MARKET,
+            tier=TIER_GENERAL, event_type="level_confirmed",
             pref_key="flow_signals",
         )
 
@@ -585,6 +671,7 @@ class StrategyNotifier:
                 "ticker": ticker,
             },
             priority=P_MARKET,
+            tier=TIER_GENERAL, event_type="contract_price_alert",
         )
 
     def notify_muse_change(self, title: str, body: str, user_id: str, data: dict | None = None):
@@ -601,6 +688,7 @@ class StrategyNotifier:
             body=body,
             data={"type": "muse_change", **(data or {})},
             priority=P_INFO,
+            tier=TIER_INFO, event_type="muse_change",
             pref_key="muse_activity",
             user_ids=[user_id],
         )
@@ -619,6 +707,7 @@ class StrategyNotifier:
             body=body,
             data={"screen": "charts", **(data or {})},
             priority=P_MARKET,
+            tier=TIER_INFO, event_type="zone_alert",
             pref_key="zone_alerts",
             user_ids=user_ids,
             interruption_level=interruption_level,
@@ -637,6 +726,7 @@ class StrategyNotifier:
             body=body,
             data={"screen": "brief", **(data or {})},
             priority=P_TRADE_ENTRY if interruption_level == "active" else P_MARKET,
+            tier=TIER_INFO, event_type="brief_event",
             pref_key="morning_brief",
             user_ids=user_ids,
             interruption_level=interruption_level,
@@ -655,6 +745,7 @@ class StrategyNotifier:
             body=f"{trade_count} trade(s) · Net P&L {'+' if net_pnl >= 0 else '-'}${abs(net_pnl):,.2f}",
             data={"screen": "daily_review", "review_date": review_date, "paper_mode": paper_mode},
             priority=P_INFO,
+            tier=TIER_INFO, event_type="review_ready",
         )
 
     def notify_review_ready_combined(self, review_date: str, total_trade_count: int,
@@ -669,6 +760,7 @@ class StrategyNotifier:
             body=f"{total_trade_count} trade(s) · Net P&L {'+' if total_net_pnl >= 0 else '-'}${abs(total_net_pnl):,.2f}",
             data={"screen": "daily_review", "review_date": review_date},
             priority=P_INFO,
+            tier=TIER_INFO, event_type="review_ready_combined",
         )
 
     def notify_market_digest_ready(self, digest_date: str):
@@ -683,6 +775,7 @@ class StrategyNotifier:
             body="News, watchlist, and portfolio performance — your morning recap is ready.",
             data={"screen": "market_digest", "digest_date": digest_date},
             priority=P_INFO,
+            tier=TIER_INFO, event_type="market_digest_ready",
         )
 
     def notify_thesis_ready(self, ticker: str, user_id: str):
@@ -696,6 +789,7 @@ class StrategyNotifier:
             body="Bandit wrote it for you — tap to read.",
             data={"screen": "ticker_thesis", "ticker": ticker},
             priority=P_INFO,
+            tier=TIER_INFO, event_type="thesis_ready",
             user_ids=[user_id],
         )
 
@@ -706,13 +800,15 @@ class StrategyNotifier:
         POST /strategy/debug/test-push) to verify a device actually receives
         pushes without needing a real or simulated trade first.
         """
-        self._dispatch(title=title, body=body, priority=P_INFO)
+        self._dispatch(title=title, body=body, priority=P_INFO,
+                       tier=TIER_INFO, event_type="test_push")
 
     # ── Internal helpers ────────────────────────────────────────────────────────
 
     def _dispatch(self, title: str, body: str, data: dict | None = None,
                   priority: int = P_INFO, pref_key: str | None = None,
-                  user_ids: list[str] | None = None, interruption_level: str | None = None):
+                  user_ids: list[str] | None = None, interruption_level: str | None = None,
+                  tier: str = TIER_INFO, event_type: str = "generic"):
         """
         Enqueue a notification. The worker thread drains in (priority, seq) order,
         so lower priority values always arrive on-device first. Items at the same
@@ -726,13 +822,19 @@ class StrategyNotifier:
         required for anything user-specific (Muse changes, per-ticker zone
         alerts). An empty list sends to nobody; None keeps the legacy
         broadcast to every enabled token (single-owner trading events).
+
+        `tier` (0.8.09) drives retry and delivery-logging policy in
+        `_send_all` — CRITICAL is retried and logged to
+        notification_deliveries, GENERAL gets one retry, INFO is
+        best-effort. `event_type` labels the row/log line (e.g.
+        "trade_exit", "confirm_entry").
         """
         if user_ids is not None and not user_ids:
             return
         with self._seq_lock:
             seq = self._seq
             self._seq += 1
-        self._queue.put((priority, seq, (title, body, data or {}, pref_key, user_ids, interruption_level)))
+        self._queue.put((priority, seq, (title, body, data or {}, pref_key, user_ids, interruption_level, tier, event_type)))
 
     # Seconds to wait between consecutive notifications. Gives iOS enough time to
     # deliver each banner individually so none are silently collapsed by the system.
@@ -752,46 +854,107 @@ class StrategyNotifier:
         last_sent_priority = None
         while True:
             try:
-                priority, seq, (title, body, data, pref_key, user_ids, interruption_level) = self._queue.get()
+                priority, seq, (title, body, data, pref_key, user_ids, interruption_level, tier, event_type) = self._queue.get()
                 # Skip the inter-notification delay for trade exits — stops and TPs
                 # are time-critical and should arrive as fast as possible.
                 if last_sent_priority is not None and priority != P_TRADE_EXIT:
                     time.sleep(self.INTER_NOTIFICATION_DELAY)
-                self._send_all(title, body, data, pref_key, user_ids, interruption_level)
+                self._send_all(title, body, data, pref_key, user_ids, interruption_level, tier, event_type)
                 last_sent_priority = priority
                 self._queue.task_done()
             except Exception as e:
                 logger.error("[StrategyNotifier] drain error: %s", e)
 
     def _send_all(self, title: str, body: str, data: dict, pref_key: str | None = None,
-                  user_ids: list[str] | None = None, interruption_level: str | None = None):
-        tokens = self._fetch_tokens(pref_key, user_ids)
-        if not tokens:
+                  user_ids: list[str] | None = None, interruption_level: str | None = None,
+                  tier: str = TIER_INFO, event_type: str = "generic"):
+        """Send one notification to every enabled token, with tier-driven
+        retries (0.8.09). Before this change a single failed Expo POST or a
+        failed token fetch silently dropped the push — only a warning log,
+        no retry, no delivery record — which is how the Dec 7 SPY 720P
+        entry/TP1/CASCADE/first-trail pushes were lost while the final leg
+        got through. CRITICAL now retries up to 3 attempts (2s, 10s
+        backoff) and every attempt is recorded to notification_deliveries;
+        GENERAL gets 1 retry; INFO is a single best-effort attempt. The
+        token fetch is re-run on each attempt so a transient Supabase
+        failure is retried too. A final give-up logs at ERROR, never
+        silently."""
+        max_attempts = TIER_MAX_ATTEMPTS.get(tier, 1)
+        last_error: str | None = None
+        for attempt in range(1, max_attempts + 1):
+            tokens = self._fetch_tokens(pref_key, user_ids)
+            if not tokens:
+                last_error = "no push tokens (fetch failed or none enabled)"
+                logger.warning("[StrategyNotifier] %s attempt %d/%d (tier=%s): %s",
+                               event_type, attempt, max_attempts, tier, last_error)
+                self._record_delivery(event_type, tier, title, data, "failed", last_error, attempt)
+                if attempt < max_attempts:
+                    time.sleep(TIER_RETRY_BACKOFF_S[attempt - 1])
+                continue
+            message = {"title": title, "body": body, "data": data, "sound": "default"}
+            if interruption_level:
+                # iOS interruption level (Expo push field). "passive" lands in
+                # Notification Center + badge without lighting the screen, so it
+                # also goes out silent.
+                message["interruptionLevel"] = interruption_level
+                if interruption_level == "passive":
+                    message.pop("sound")
+            failures: list[str] = []
+            for token in tokens:
+                try:
+                    resp = requests.post(
+                        EXPO_PUSH_URL,
+                        json={"to": token, **message},
+                        headers={
+                            "Accept":          "application/json",
+                            "Accept-Encoding": "gzip, deflate",
+                            "Content-Type":    "application/json",
+                        },
+                        timeout=8,
+                    )
+                    if resp.status_code != 200:
+                        failures.append(f"{token[:12]}… → {resp.status_code}: {resp.text[:120]}")
+                except Exception as e:
+                    failures.append(f"{token[:12]}… → {e}")
+            if not failures:
+                logger.info("[StrategyNotifier] %s sent (tier=%s, attempt %d/%d, tokens=%d): %s",
+                            event_type, tier, attempt, max_attempts, len(tokens), title)
+                self._record_delivery(event_type, tier, title, data, "sent", None, attempt)
+                return
+            last_error = "; ".join(failures)
+            logger.warning("[StrategyNotifier] %s attempt %d/%d (tier=%s) failed: %s",
+                           event_type, attempt, max_attempts, tier, last_error)
+            self._record_delivery(event_type, tier, title, data, "failed", last_error, attempt)
+            if attempt < max_attempts:
+                time.sleep(TIER_RETRY_BACKOFF_S[attempt - 1])
+        logger.error("[StrategyNotifier] %s FAILED after %d attempt(s) (tier=%s): %s — %s",
+                     event_type, max_attempts, tier, title, last_error)
+
+    def _record_delivery(self, event_type: str, tier: str, title: str, data: dict,
+                         status: str, error: str | None, attempts: int):
+        """Best-effort delivery-attempt log for CRITICAL notifications
+        (0.8.09) — one row per attempt, so a dropped trade push is
+        diagnosable from data instead of inference. Never raises: a
+        missing/unapplied notification_deliveries table (the migration
+        needs applying in Supabase) must never break delivery itself —
+        the insert sits outside the send path. GENERAL/INFO attempts are
+        log lines only, to keep the table focused on money-moving events."""
+        if tier != TIER_CRITICAL:
             return
-        message = {"title": title, "body": body, "data": data, "sound": "default"}
-        if interruption_level:
-            # iOS interruption level (Expo push field). "passive" lands in
-            # Notification Center + badge without lighting the screen, so it
-            # also goes out silent.
-            message["interruptionLevel"] = interruption_level
-            if interruption_level == "passive":
-                message.pop("sound")
-        for token in tokens:
-            try:
-                resp = requests.post(
-                    EXPO_PUSH_URL,
-                    json={"to": token, **message},
-                    headers={
-                        "Accept":          "application/json",
-                        "Accept-Encoding": "gzip, deflate",
-                        "Content-Type":    "application/json",
-                    },
-                    timeout=8,
-                )
-                if resp.status_code != 200:
-                    logger.warning("[StrategyNotifier] Expo %s → %s", token, resp.text[:120])
-            except Exception as e:
-                logger.warning("[StrategyNotifier] send failed: %s", e)
+        try:
+            row = {
+                "event_type":  event_type,
+                "tier":        tier,
+                "title":       title,
+                "trade_id":    (data or {}).get("trade_id"),
+                "strategy_id": (data or {}).get("strategy_id"),
+                "status":      status,
+                "error":       error,
+                "attempts":    attempts,
+            }
+            self._sb.table("notification_deliveries").insert(row).execute()
+        except Exception as e:
+            logger.warning("[StrategyNotifier] delivery log insert failed (non-fatal): %s", e)
 
     def _fetch_tokens(self, pref_key: str | None = None,
                       user_ids: list[str] | None = None) -> list[str]:
