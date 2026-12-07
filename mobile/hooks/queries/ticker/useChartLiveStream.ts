@@ -1,9 +1,17 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
+import { AppState } from 'react-native';
 import { RAILWAY_BASE_URL } from '@/lib/railway.config';
 
 export interface UseChartLiveStreamResult {
   /** Latest real-time last-trade price, or null before the first tick. */
   price: number | null;
+  /** Wall-clock ms of the last published tick, or null before the first
+   *  tick. Lets the chart gate its forming bar on freshness instead of
+   *  painting from a price that survived backgrounding (Dec 7: the $721.69
+   *  tick lived on after the app was backgrounded and re-seeded the
+   *  forming bar on reopen, painting a big green candle that corrected to
+   *  $719.80 seconds later when the socket reconnected). */
+  priceAt: number | null;
   connected: boolean;
   /** True once several reconnect attempts in a row have failed — signals the
    *  caller to fall back to a different price source and/or notify the user.
@@ -37,7 +45,9 @@ export function useChartLiveStream(
   // Tagged with the socket's ticker: on a ticker switch the previous
   // ticker's last price would otherwise be returned for a render (until the
   // effect cleanup nulls it) and seed the new chart's forming candle.
-  const [tick, setTick] = useState<{ url: string; price: number } | null>(null);
+  // `at` is the wall-clock ms the tick was received — the forming bar
+  // gates on it (see priceAt below).
+  const [tick, setTick] = useState<{ url: string; price: number; at: number } | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
@@ -45,8 +55,8 @@ export function useChartLiveStream(
   const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Coalescing: newest trade not yet published, the last published one,
   // and the pending flush.
-  const pendingRef = useRef<{ url: string; price: number } | null>(null);
-  const publishedRef = useRef<{ url: string; price: number } | null>(null);
+  const pendingRef = useRef<{ url: string; price: number; at: number } | null>(null);
+  const publishedRef = useRef<{ url: string; price: number; at: number } | null>(null);
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFlushAt = useRef(0);
   const attemptsRef = useRef(0);
@@ -57,6 +67,22 @@ export function useChartLiveStream(
     ? RAILWAY_BASE_URL.replace(/^https?/, (s) => (s === 'https' ? 'wss' : 'ws'))
         + `/ws/chart/${ticker.toUpperCase()}/live`
     : null;
+
+  // Drops the last tick (price → null) without touching the reconnect
+  // state — the price is no longer live, so the chart must not paint a
+  // forming bar from it. Clears publishedRef too: otherwise the
+  // same-price dedup in flush() would swallow the first tick after a
+  // reconnect when the price happens to be unchanged, and the forming
+  // bar would never re-seed.
+  const clearTick = useCallback(() => {
+    if (flushTimer.current) {
+      clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
+    pendingRef.current = null;
+    publishedRef.current = null;
+    setTick(null);
+  }, []);
 
   const connect = useCallback(() => {
     if (!wsUrl || !mountedRef.current) return;
@@ -86,7 +112,7 @@ export function useChartLiveStream(
         const msg = JSON.parse(event.data as string);
         if (!mountedRef.current) return;
         if (msg.type === 'price_update' && typeof msg.price === 'number') {
-          pendingRef.current = { url: wsUrl, price: msg.price };
+          pendingRef.current = { url: wsUrl, price: msg.price, at: Date.now() };
           if (flushTimer.current) return; // a flush is already scheduled
           const flush = () => {
             flushTimer.current = null;
@@ -113,6 +139,9 @@ export function useChartLiveStream(
       if (openTimer.current) { clearTimeout(openTimer.current); openTimer.current = null; }
       if (!mountedRef.current) return;
       setConnected(false);
+      // The price is no longer live — clear it so the chart never paints
+      // a forming bar from it (Dec 7 stale-price bug).
+      clearTick();
       if (!shouldReconnectRef.current || !enabled) return;
       const delay = Math.min(2000 * 1.6 ** attemptsRef.current, 20000);
       attemptsRef.current += 1;
@@ -127,7 +156,39 @@ export function useChartLiveStream(
     ws.onerror = () => {
       ws.close();
     };
-  }, [wsUrl, enabled]);
+  }, [wsUrl, enabled, clearTick]);
+
+  // Closes whatever socket is currently held (even one that still looks
+  // OPEN) and reconnects immediately, bypassing the exponential backoff —
+  // the foreground-resume case, where waiting on a natural onclose would
+  // leave the chart without a live price for the rest of the backoff.
+  // Strips the old socket's listeners before closing it: otherwise its
+  // onclose still fires (close is always async) and would schedule its
+  // own backed-off reconnect on top of this one. Mirrors
+  // MarketStreamContext.forceReconnect.
+  const forceReconnect = useCallback(() => {
+    if (!enabled) return;
+    if (reconnectTimer.current) {
+      clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
+    }
+    if (openTimer.current) {
+      clearTimeout(openTimer.current);
+      openTimer.current = null;
+    }
+    const old = wsRef.current;
+    if (old) {
+      old.onopen = null;
+      old.onmessage = null;
+      old.onerror = null;
+      old.onclose = null;
+      old.close();
+    }
+    wsRef.current = null;
+    attemptsRef.current = 0;
+    clearTick();
+    connect();
+  }, [connect, clearTick, enabled]);
 
   const disconnect = useCallback(() => {
     shouldReconnectRef.current = false;
@@ -166,6 +227,27 @@ export function useChartLiveStream(
     // re-runs exactly when the target socket changes (no reconnect storm).
   }, [connect, disconnect, enabled, wsUrl]);
 
+  // Backgrounding can silently suspend the socket on iOS/Android without
+  // ever firing a JS close event — the app resumes with a stale last price
+  // still showing (Dec 7: the $721.69 tick survived backgrounding and
+  // re-seeded the forming bar on reopen). Clear the price on background so
+  // it is never presented as live, and force an immediate reconnect on
+  // foreground instead of waiting out the backoff.
+  const appStateRef = useRef(AppState.currentState);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next) => {
+      const prev = appStateRef.current;
+      appStateRef.current = next;
+      if (next === 'active' && prev !== 'active') {
+        forceReconnect();
+      } else if (next === 'background' || next === 'inactive') {
+        clearTick();
+      }
+    });
+    return () => sub.remove();
+  }, [forceReconnect, clearTick]);
+
   const price = tick && tick.url === wsUrl ? tick.price : null;
-  return { price, connected, error };
+  const priceAt = tick && tick.url === wsUrl ? tick.at : null;
+  return { price, priceAt, connected, error };
 }
