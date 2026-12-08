@@ -12,7 +12,7 @@ import { useThemeColors } from '@/lib/useColorScheme';
 import { TickerContractsModal } from '@/common/components/ticker/TickerContractsModal';
 import { AdvancedPriceChart, ChartReferenceLine, ChartWatchZone, ChartWatchDraft, ChartAutoZone } from '@/common/components/ticker/AdvancedPriceChart';
 import type { LegacyTradeLine, LegacyTradeMarker } from '@/common/components/ticker/AdvancedPriceChart';
-import { TVChart } from '@/common/components/ticker/TVChart';
+import { TVChart, FORMING_BAR_FRESH_MS } from '@/common/components/ticker/TVChart';
 import { ZoneDetailSheet } from '@/common/components/ticker/ZoneDetailSheet';
 import { ChartBottomToolbar, CHART_PILLS_CLEARANCE } from '@/common/components/ticker/ChartBottomToolbar';
 import { ChartPositionStrip } from '@/common/components/ticker/ChartPositionStrip';
@@ -265,12 +265,26 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
   // tail poll re-runs at once instead of waiting out the interval. Under
   // 60s the gap is a bar or two and the normal poll covers it.
   const [awayReloadNonce, setAwayReloadNonce] = useState(0);
+  // After ANY backgrounding the forming bar is held until a fresh tick
+  // arrives (the streams clear their last price on background — see
+  // useChartLiveStream / MarketStreamContext — so TVChart has no fresh
+  // price to seed it from). The "Updating…" pill stays up until that
+  // first fresh tick lands, not just until the history poll does (Dec 7:
+  // the pill cleared the moment the poll landed, exactly when the stale
+  // $721.69 price re-seeded the forming bar). The 60s threshold above
+  // still governs the history catch-up only; the forming-bar hold has no
+  // threshold — any backgrounding gets it.
+  const [awaitingFreshAfterForeground, setAwaitingFreshAfterForeground] = useState(false);
+  const handleStreamFresh = useCallback(() => setAwaitingFreshAfterForeground(false), []);
   const awayAtRef = useRef<number | null>(null);
   useEffect(() => {
     const sub = AppState.addEventListener('change', (st) => {
       if (st === 'active') {
-        if (awayAtRef.current != null && Date.now() - awayAtRef.current > 60_000) {
-          setAwayReloadNonce(n => n + 1);
+        if (awayAtRef.current != null) {
+          if (Date.now() - awayAtRef.current > 60_000) {
+            setAwayReloadNonce(n => n + 1);
+          }
+          setAwaitingFreshAfterForeground(true);
         }
         awayAtRef.current = null;
       } else if (st === 'background' || st === 'inactive') {
@@ -279,6 +293,13 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
     });
     return () => sub.remove();
   }, []);
+  // Safety: never leave the pill stuck if the stream never comes back
+  // fresh (e.g. a dead connection) — 15s is long past a normal reconnect.
+  useEffect(() => {
+    if (!awaitingFreshAfterForeground) return;
+    const t = setTimeout(() => setAwaitingFreshAfterForeground(false), 15_000);
+    return () => clearTimeout(t);
+  }, [awaitingFreshAfterForeground]);
 
   // Legacy engine's data — only when the legacy engine is actually showing.
   // Gated on chartLive alone, it fetched full history (and re-polled every
@@ -1056,7 +1077,8 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
             onTickerPress={openSearch}
             setTapeInfo={setTapeInfo}
             isBrief={briefTickers.has(activeTicker)}
-            renderChart={({ streamPrice, resolvedLivePrice, displayPositive }) => (
+            onStreamFresh={handleStreamFresh}
+            renderChart={({ streamPrice, streamPriceAt, resolvedLivePrice, displayPositive }) => (
               useTVChart ? (
                 <TVChart
                   key={activeTicker}
@@ -1073,6 +1095,7 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
                   referenceLines={chartReferenceLines}
                   levelBands={briefLevelBands}
                   livePrice={streamPrice}
+                  livePriceAt={streamPriceAt}
                   onAutoZoneTap={handleTVAutoZoneTap}
                   onWatchZoneTap={handleTVWatchZoneTap}
                   selectedWatchZoneId={tappedAlert?.id ?? null}
@@ -1141,7 +1164,7 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
             candles are still valid, this only says the newest ones are
             being drawn. Drops down when the alert pill is showing so the
             two never stack. */}
-        {(lazyHistory.catchingUp || legacyCatchingUp) && (
+        {(lazyHistory.catchingUp || legacyCatchingUp || awaitingFreshAfterForeground) && (
           <View style={{ position: 'absolute', top: tappedAlert ? 64 : 16, left: 0, right: 0, alignItems: 'center' }} pointerEvents="none">
             <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: colors.card, borderRadius: 10, borderWidth: 1, borderColor: colors.border, paddingVertical: 6, paddingHorizontal: 12, gap: 8 }}>
               <ActivityIndicator size="small" color={colors.textSecondary} />
@@ -1263,6 +1286,11 @@ interface ChartLiveValues {
   /** Streamed only (Alpaca, else /ws/prices) — never the REST snapshot,
    *  which can be minutes old and would paint a stale forming candle. */
   streamPrice: number | null;
+  /** Wall-clock ms of the last tick behind `streamPrice` (from whichever
+   *  stream source is in use), or null before the first tick. TVChart
+   *  gates its forming bar on it — a tick older than
+   *  FORMING_BAR_FRESH_MS is stale and never seeds the bar. */
+  streamPriceAt: number | null;
   /** Streamed, else the REST snapshot (legacy engine + tape). */
   resolvedLivePrice: number | null;
   displayPositive: boolean;
@@ -1284,7 +1312,7 @@ const TAPE_PUBLISH_MS = 1_000;
  */
 function ChartLivePane({
   ticker, stockData, tapeActive, streamActive = true, tapeSignal, tapeLens, tapeLoading, onSignalPress, onTickerPress, setTapeInfo, renderChart,
-  isBrief = false,
+  isBrief = false, onStreamFresh,
 }: {
   ticker: string;
   /** In the Morning Brief — the tape shows an "MB" tag by the symbol. */
@@ -1300,14 +1328,29 @@ function ChartLivePane({
   onTickerPress: () => void;
   setTapeInfo: (info: ChartTapeInfo | null) => void;
   renderChart: (live: ChartLiveValues) => React.ReactNode;
+  /** Called the moment the stream price is fresh again — lets the parent
+   *  clear the post-foreground "Updating…" hold (see
+   *  awaitingFreshAfterForeground). */
+  onStreamFresh?: () => void;
 }) {
   const { source: chartPriceSource } = useChartPriceSource();
   const useAlpacaStream = chartPriceSource === 'alpaca';
   const chartStream = useChartLiveStream(ticker, useAlpacaStream && streamActive);
-  const { livePrices } = useMarketStream([ticker], { enabled: streamActive });
+  const { livePrices, livePricesAt } = useMarketStream([ticker], { enabled: streamActive });
   const alpacaUsable = useAlpacaStream && !chartStream.error && chartStream.price != null;
   const streamPrice = alpacaUsable ? chartStream.price! : livePrices[ticker] ?? null;
+  const streamPriceAt = alpacaUsable ? chartStream.priceAt : livePricesAt[ticker] ?? null;
   const resolvedLivePrice = streamPrice ?? stockData?.current_price ?? null;
+
+  // Report the first fresh tick after a foreground (or any reconnect) so
+  // the parent can drop its "Updating…" hold — the forming bar is only
+  // re-seeded from a fresh tick, so this is also the moment the latest
+  // candle becomes trustworthy again.
+  useEffect(() => {
+    if (streamPriceAt != null && Date.now() - streamPriceAt <= FORMING_BAR_FRESH_MS) {
+      onStreamFresh?.();
+    }
+  }, [streamPriceAt, onStreamFresh]);
 
   const dayRefPrice = (stockData?.current_price != null && stockData?.price_change != null)
     ? stockData.current_price - stockData.price_change
@@ -1361,7 +1404,7 @@ function ChartLivePane({
     return () => setTapeInfo(null);
   }, [tapeActive, ticker, tapePrice, tapeSignal, tapeLens, tapeLoading, isBrief, onSignalPress, onTickerPress, setTapeInfo]);
 
-  return <>{renderChart({ streamPrice, resolvedLivePrice, displayPositive })}</>;
+  return <>{renderChart({ streamPrice, streamPriceAt, resolvedLivePrice, displayPositive })}</>;
 }
 
 /** Route wrapper — feeds ?ticker= deep links into ChartsContent. */

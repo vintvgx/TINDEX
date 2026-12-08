@@ -168,6 +168,15 @@ export interface TVChartProps {
    *  hidden unless this is on (same as AdvancedPriceChart). */
   showSessionLines?: boolean;
   livePrice?: number | null;
+  /** Wall-clock ms of the last tick behind `livePrice` (from
+   *  useChartLiveStream.priceAt / MarketStreamContext.livePricesAt), or
+   *  null when no tick has arrived yet. The forming bar gates on it: a
+   *  tick older than FORMING_BAR_FRESH_MS during market hours is stale
+   *  and never seeds the forming bar (Dec 7: the $721.69 tick survived
+   *  backgrounding and re-seeded the forming bar on reopen). Callers
+   *  that omit it get no forming bar at all — pass the timestamp
+   *  alongside the price. */
+  livePriceAt?: number | null;
   onAutoZoneTap?: (zone: ChartAutoZone) => void;
   onWatchZoneTap?: (zone: ChartWatchZone) => void;
   /** This alert line draws highlighted (thicker, full opacity) — the one
@@ -255,6 +264,13 @@ const INTERVAL_SECONDS: Record<string, number> = { '1m': 60, '5m': 300, '15m': 9
 const SESSION_OPEN_MIN = 9 * 60 + 30;
 /** Live ticks are coalesced to at most one per this many ms (see tickPrice). */
 const TICK_MIN_MS = 500;
+/** How old a tick may be before the forming bar stops trusting it. During
+ *  market hours the stream publishes at most every 500ms, so a tick older
+ *  than this is a stale survivor of backgrounding, not a live price (Dec 7:
+ *  the $721.69 tick lived on after the app was backgrounded and re-seeded
+ *  the forming bar on reopen, painting a big green candle that corrected
+ *  to $719.80 seconds later when the socket reconnected). */
+export const FORMING_BAR_FRESH_MS = 10_000;
 const SESSION_CLOSE_MIN = 16 * 60;
 
 /** ET calendar date + minute-of-day + second-of-day for a unix time.
@@ -336,7 +352,7 @@ function foldOrbBar(d: OrbDay, c: TVCandle) {
 export function TVChart({
   data, isLoading, autoZones, watchZones, orbRange, showOrbRange,
   sessionReferenceLines, referenceLines, levelBands, showSessionLines, onAutoZoneTap, onWatchZoneTap, resetKey, emas, mode, crosshair = true, style,
-  visibleSeconds, onRequestMoreHistory, historyExhausted, onAddAlertAtPrice, livePrice,
+  visibleSeconds, onRequestMoreHistory, historyExhausted, onAddAlertAtPrice, livePrice, livePriceAt,
   selectedWatchZoneId, onChartInteract, tradeOverlay, onTradeMarkerPress,
   selectedTradeLineKey, onTradeLineTap, onTradeLineDrag, previewLine,
   tradeDirection, exitChips, pendingExit, onExitChip, onPendingDismiss, onTradeLineDelete,
@@ -490,7 +506,19 @@ export function TVChart({
     // tick, and ticks during the handshake only compete with it for the JS
     // thread.
     if (!chartReady) return;
-    if (tickPrice == null || !isFinite(tickPrice) || tickPrice <= 0 || !baseCandles?.length) return;
+    // No fresh tick (stream down / backgrounded / not yet connected): never
+    // paint a forming bar from a stale price — show only completed bars
+    // (lastBar falls back to baseLast). Clear any forming bar a stale tick
+    // seeded, so it can't linger on the fresh history after a foreground
+    // (liveTail would otherwise keep folding it onto the new last bar —
+    // Dec 7: the $721.69 tick re-seeded the forming bar on reopen).
+    const fresh =
+      tickPrice != null && isFinite(tickPrice) && tickPrice > 0 &&
+      livePriceAt != null && Date.now() - livePriceAt <= FORMING_BAR_FRESH_MS;
+    if (!fresh || !baseCandles?.length) {
+      setLiveBar(prev => (prev && prev.k === liveKey ? null : prev));
+      return;
+    }
     if (!barSec && !isDailyBars) return;
     const now = Math.floor(Date.now() / 1000);
     const et = etParts(now);
@@ -518,7 +546,7 @@ export function TVChart({
       }
       return { t: bucket, o: p, h: p, l: p, c: p, v: 0, k };
     });
-  }, [chartReady, tickPrice, baseCandles, barSec, isDailyBars, liveKey]);
+  }, [chartReady, tickPrice, livePriceAt, baseCandles, barSec, isDailyBars, liveKey]);
 
   // ── Hot path vs. cold path ─────────────────────────────────────────
   // Like TradingView, a tick must only move the forming bar. Everything

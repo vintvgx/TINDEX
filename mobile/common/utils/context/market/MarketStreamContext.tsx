@@ -12,6 +12,14 @@ export interface MarketSentiment {
 
 export interface MarketStreamState {
   livePrices: Record<string, number>;
+  /** Wall-clock ms of the last price_update frame that carried each
+   *  ticker's price, or absent before the first frame. Lets the chart
+   *  gate its forming bar on freshness instead of painting from a price
+   *  that survived backgrounding (Dec 7: the $721.69 tick lived on and
+   *  re-seeded the forming bar on reopen). Cleared with livePrices on
+   *  disconnect / forced reconnect — a price with no fresh timestamp is
+   *  not presented as live. */
+  livePricesAt: Record<string, number>;
   vix: number | null;
   spy: number | null;
   sentiment: MarketSentiment | null;
@@ -60,6 +68,7 @@ const LIVENESS_CHECK_INTERVAL_MS = 15000;
 export function MarketStreamProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<MarketStreamState>({
     livePrices: {},
+    livePricesAt: {},
     vix: null,
     spy: null,
     sentiment: null,
@@ -129,13 +138,23 @@ export function MarketStreamProvider({ children }: { children: ReactNode }) {
           sentiment?: MarketSentiment;
         };
         if (msg.type === 'price_update') {
-          setState(prev => ({
-            ...prev,
-            livePrices: msg.prices    ?? prev.livePrices,
-            vix:        msg.vix       ?? prev.vix,
-            spy:        msg.spy       ?? prev.spy,
-            sentiment:  msg.sentiment ?? prev.sentiment,
-          }));
+          const now = Date.now();
+          setState(prev => {
+            // Stamp every ticker this frame carried — the chart gates its
+            // forming bar on these timestamps (see livePricesAt).
+            const nextPricesAt = { ...prev.livePricesAt };
+            if (msg.prices) {
+              for (const t of Object.keys(msg.prices)) nextPricesAt[t] = now;
+            }
+            return {
+              ...prev,
+              livePrices: msg.prices    ?? prev.livePrices,
+              livePricesAt: msg.prices ? nextPricesAt : prev.livePricesAt,
+              vix:        msg.vix       ?? prev.vix,
+              spy:        msg.spy       ?? prev.spy,
+              sentiment:  msg.sentiment ?? prev.sentiment,
+            };
+          });
         }
       } catch { /* ignore malformed frames */ }
     };
@@ -152,7 +171,10 @@ export function MarketStreamProvider({ children }: { children: ReactNode }) {
       const delay = Math.min(BASE_RECONNECT_DELAY_MS * 1.6 ** attemptsRef.current, MAX_RECONNECT_DELAY_MS);
       attemptsRef.current += 1;
       console.log('[MarketStream] disconnected — reconnecting in', Math.round(delay), 'ms');
-      setState(prev => ({ ...prev, connected: false }));
+      // The prices are no longer live — clear them (and their timestamps)
+      // so no consumer paints from them until the first new frame lands
+      // (Dec 7 stale-price bug: the $721.69 tick survived backgrounding).
+      setState(prev => ({ ...prev, connected: false, livePrices: {}, livePricesAt: {} }));
       reconnectRef.current = setTimeout(connect, delay);
     };
   }, [sendSubscription]);
@@ -178,6 +200,10 @@ export function MarketStreamProvider({ children }: { children: ReactNode }) {
     }
     wsRef.current = null;
     attemptsRef.current = 0;
+    // Fresh connection — the old prices are stale by definition. Clear
+    // them (and their timestamps) so no consumer paints from them until
+    // the first new frame lands.
+    setState(prev => ({ ...prev, livePrices: {}, livePricesAt: {} }));
     connect();
   }, [connect]);
 
