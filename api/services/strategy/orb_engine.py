@@ -424,6 +424,10 @@ class ORBEngine(GateWatchMixin):
         self._last_loss_by_direction: dict  = {}
         # Accumulates P&L across partial exits for the current open trade.
         self._active_trade_pnl:       float = 0.0
+        # Counts exit legs for the current open trade — feeds the
+        # trade-closed summary notification (0.8.09). Reset per trade
+        # alongside _active_trade_pnl.
+        self._active_trade_legs:      int = 0
         # Chart trade overlay (display only — never read by exit logic):
         # banked P&L of the open trade's exited legs (restored from the row on
         # restart, unlike _active_trade_pnl), its underlying at entry, and a
@@ -1864,6 +1868,7 @@ class ORBEngine(GateWatchMixin):
             self.timer_notified   = False
             self._sl_grace_notified = False  # reset for this trade's own grace window
             self._active_trade_pnl = 0.0  # reset accumulator for this trade
+            self._active_trade_legs = 0  # reset leg counter for this trade
             self._overlay_realized_pnl = 0.0
             self._overlay_entry_underlying = self._last_underlying_price
             # Seed the overlay delta from the contract just selected, so the
@@ -3548,6 +3553,7 @@ class ORBEngine(GateWatchMixin):
                 self.exit_manager.be_stop_active = True
 
         self._active_trade_pnl     += pnl
+        self._active_trade_legs     += 1
         self._session_realized_pnl += pnl
         self._overlay_realized_pnl += pnl
 
@@ -3630,6 +3636,19 @@ class ORBEngine(GateWatchMixin):
                 ))
             except Exception as _v2_e:
                 logger.warning("[ORBEngine] v2 leg event failed (non-fatal): %s", _v2_e)
+            logger.info("[ORBEngine] Exit %s qty=%d reason=%s @ $%.2f",
+                        action["type"], qty_closed, reason, exit_premium)
+            self.debug.emit("SUCCESS", f"{_tag} Exit {action['type']} qty={qty_closed} "
+                                       f"reason={reason} @ ${exit_premium:.2f} pnl=${pnl:.2f} "
+                                       f"session_pnl=${self._session_realized_pnl:.0f}")
+        except Exception as e:
+            logger.error("[ORBEngine] Exit log failed: %s", e)
+            self.debug.emit("ERROR", f"Exit log failed: {e}")
+        # Notify in its own try (0.8.09) — a log-write failure must never
+        # silently eat a trade notification. log_exit currently swallows
+        # its own exceptions, so this was benign; the split makes it
+        # structurally impossible for a future log failure to drop a push.
+        try:
             self.notifier.notify_exit(
                 ticker=self.ticker,
                 contract_symbol=contract_snapshot,
@@ -3641,14 +3660,23 @@ class ORBEngine(GateWatchMixin):
                 paper_mode=self.paper,
                 strategy_id=self.strategy_id,
             )
-            logger.info("[ORBEngine] Exit %s qty=%d reason=%s @ $%.2f",
-                        action["type"], qty_closed, reason, exit_premium)
-            self.debug.emit("SUCCESS", f"{_tag} Exit {action['type']} qty={qty_closed} "
-                                       f"reason={reason} @ ${exit_premium:.2f} pnl=${pnl:.2f} "
-                                       f"session_pnl=${self._session_realized_pnl:.0f}")
+            if closing_all:
+                # Trade-closed summary (0.8.09): the trade total + leg
+                # count, in addition to this leg's own notification — so
+                # one missed leg can never hide what the trade made.
+                self.notifier.notify_trade_closed(
+                    ticker=self.ticker,
+                    contract_symbol=contract_snapshot,
+                    total_pnl=_cum_pnl,
+                    leg_count=self._active_trade_legs,
+                    profile_key=self.profile_key,
+                    paper_mode=self.paper,
+                    strategy_id=self.strategy_id,
+                    trade_id=self.active_trade_id,
+                )
         except Exception as e:
-            logger.error("[ORBEngine] Exit log/notify failed: %s", e)
-            self.debug.emit("ERROR", f"Exit log/notify failed: {e}")
+            logger.error("[ORBEngine] Exit notify failed: %s", e)
+            self.debug.emit("ERROR", f"Exit notify failed: {e}")
 
     # ── Limit sell ladder (resting DAY limit sells — limit_order_tracker.py) ──
 
