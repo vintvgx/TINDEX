@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, Fragment } from 'react';
 import {
   View, Text, ScrollView, TouchableOpacity, SafeAreaView,
   ActivityIndicator, RefreshControl, StyleSheet,
@@ -17,6 +17,7 @@ import { PendingConfirmationCard } from '@/common/components/strategy/PendingCon
 import { useCandidateBreakouts } from '@/hooks/queries/strategy/useCandidateBreakouts';
 import { CandidateBreakoutCard } from '@/common/components/strategy/CandidateBreakoutCard';
 import { useLivePositionsData, LivePositionsBody } from '@/common/components/strategy/LivePositionsSection';
+import { useAccountMode } from '@/hooks/useAccountMode';
 import { useORBMonitoringState } from '@/hooks/queries/orb/useORBMonitoringState';
 import { useOrbServiceAlert } from '@/hooks/useOrbServiceAlert';
 import {
@@ -117,6 +118,15 @@ const DashboardScreen = () => {
   const paperPositions = useLivePositionsData('paper');
   const totalActive = livePositions.filteredPositions.length + paperPositions.filteredPositions.length;
   const isLoading = livePositions.isLoading || paperPositions.isLoading;
+
+  // Position sections render in global-mode order — the active account
+  // first. Only modes with open positions render, in that order.
+  const { mode: accountMode } = useAccountMode();
+  const orderedPositionModes: readonly ('live' | 'paper')[] =
+    accountMode === 'paper' ? ['paper', 'live'] : ['live', 'paper'];
+  const visiblePositionModes = orderedPositionModes.filter(
+    (m) => (m === 'live' ? livePositions : paperPositions).filteredPositions.length > 0,
+  );
 
   // Tickers with an active LIVE option position — shown as their own Market
   // tiles ahead of the default watchlist (VIX always stays first). Only
@@ -439,33 +449,23 @@ const DashboardScreen = () => {
             </View>
           ) : (
             <>
-              {/* ── LIVE positions ────────────────────────────── */}
-              {livePositions.filteredPositions.length > 0 && (
-                <>
-                  <View style={styles.modeSubHeader}>
-                    <View style={[styles.modeSubDot, { backgroundColor: '#30D158' }]} />
-                    <Text style={[styles.modeSubLabel, { color: '#30D158' }]}>LIVE</Text>
-                    <Text style={[styles.modeSubCount, { color: colors.textTertiary }]}>
-                      {livePositions.filteredPositions.length} active
-                    </Text>
-                  </View>
-                  <LivePositionsBody data={livePositions} mode="live" colors={colors} />
-                </>
-              )}
-
-              {/* ── PAPER positions ───────────────────────────── */}
-              {paperPositions.filteredPositions.length > 0 && (
-                <>
-                  <View style={[styles.modeSubHeader, livePositions.filteredPositions.length > 0 && { marginTop: 8 }]}>
-                    <View style={[styles.modeSubDot, { backgroundColor: '#FF9F0A' }]} />
-                    <Text style={[styles.modeSubLabel, { color: '#FF9F0A' }]}>PAPER</Text>
-                    <Text style={[styles.modeSubCount, { color: colors.textTertiary }]}>
-                      {paperPositions.filteredPositions.length} active
-                    </Text>
-                  </View>
-                  <LivePositionsBody data={paperPositions} mode="paper" colors={colors} />
-                </>
-              )}
+              {/* ── Positions — the active mode's section first ── */}
+              {visiblePositionModes.map((m, i) => {
+                const data = m === 'live' ? livePositions : paperPositions;
+                const accent = m === 'live' ? '#30D158' : '#FF9F0A';
+                return (
+                  <Fragment key={m}>
+                    <View style={[styles.modeSubHeader, i > 0 && { marginTop: 8 }]}>
+                      <View style={[styles.modeSubDot, { backgroundColor: accent }]} />
+                      <Text style={[styles.modeSubLabel, { color: accent }]}>{m === 'live' ? 'LIVE' : 'PAPER'}</Text>
+                      <Text style={[styles.modeSubCount, { color: colors.textTertiary }]}>
+                        {data.filteredPositions.length} active
+                      </Text>
+                    </View>
+                    <LivePositionsBody data={data} mode={m} colors={colors} />
+                  </Fragment>
+                );
+              })}
             </>
           )
         )}

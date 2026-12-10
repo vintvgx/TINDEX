@@ -4,7 +4,7 @@ import { useThemeColors } from '@/lib/useColorScheme';
 import { useAlpacaAccountsHistory } from '@/hooks/queries/strategy/useAlpacaAccounts';
 import { useLiveEquity } from '@/hooks/queries/strategy/useLiveEquity';
 import { accountAvailableFunds } from '@/common/components/home/views/DynamicAccountView';
-import { useChartAccountMode } from '@/hooks/useChartAccountMode';
+import { useAccountMode } from '@/hooks/useAccountMode';
 
 const money = (v: number | null | undefined) =>
   v == null ? '—' : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -18,12 +18,12 @@ interface LiveAccountStripProps {
 /**
  * Read-only account summary pinned under the chart toolbar: Equity,
  * Available funds, and today's P&L — the same figures the Home account card
- * shows. Live or paper per the Profile setting (useChartAccountMode). Also
+ * shows. Live or paper per the global account mode (useAccountMode). Also
  * gives the ticker wheel thumb room above the screen edge.
  */
 export function LiveAccountStrip({ bottomInset = 0 }: LiveAccountStripProps) {
   const colors = useThemeColors();
-  const { mode } = useChartAccountMode();
+  const { mode } = useAccountMode();
   const { account, displayEquity, resyncing } = useLiveEquity(mode);
   const { data: history } = useAlpacaAccountsHistory();
 

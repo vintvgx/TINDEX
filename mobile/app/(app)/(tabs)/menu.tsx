@@ -31,6 +31,7 @@ const SECTIONS: { title: string; items: { key: string; label: string; icon: stri
       { key: 'position', label: 'Positions', icon: 'briefcase-outline' },
       { key: 'options', label: 'Contracts', icon: 'layers-outline' },
       { key: 'simulation', label: 'Simulation', icon: 'flask-outline' },
+      { key: 'simulator', label: 'Simulator', icon: 'game-controller-outline' },
     ],
   },
 ];

@@ -13,7 +13,7 @@
 | `routes/news_routes.py` | `news` | *(none)* | `GET /market-news` — general market news (Finnhub `general_news`) for the Home card's headlines: `[{headline, source, url, image, published_at}]`, newest first, ≤20, cached 15 min |
 | `routes/ticker_brief_routes.py` | `ticker_brief` | *(none)* | Ticker sheet brief — one GET per section (`/ticker/<sym>/snapshot`, `levels`, `flow`, `analysts`, `institutional`, `linked`, `catalysts`) + `POST /ticker/<sym>/explain`; always 200 with a `{data, asOf, ttlSeconds, stale}` envelope |
 | `routes/yahoo_routes.py` | `yahoo` | *(none)* | Yahoo Finance gainers/losers/trending/most-active, `/watchlist/all` |
-| `routes/monitoring_routes.py` | `monitoring` | *(none)* | ORB service, options contract monitor, `/services/*` unified control, global `ORB_SERVICE` / `OPTIONS_MONITOR_SERVICE` state |
+| `routes/monitoring_routes.py` | `monitoring` | *(none)* | ORB service, options contract monitor, `/services/*` unified control, global `ORB_SERVICE` / `OPTIONS_MONITOR_SERVICE` state; `POST /admin/restart-server` (Railway deployment restart via `RAILWAY_API_TOKEN` / `RAILWAY_DEPLOYMENT_ID` env vars) |
 | `routes/options_routes.py` | `options` | *(none)* | Options chain fetch, track-option CRUD, tracked-options list, suggested contracts |
 | `routes/portfolio_routes.py` | `portfolio` | *(none)* | Portfolio price refresh, portfolio metrics |
 | `routes/agent_routes.py` | `agent` | *(none)* | TINDEX AI chat (SSE stream), contract AI scoring |

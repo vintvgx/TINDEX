@@ -6,9 +6,12 @@ they are never duplicated across the process.
 """
 
 import asyncio
+import json
+import os
 import threading
 from datetime import datetime, timezone
 
+import requests
 from flask import Blueprint, jsonify, request
 
 from log.logging_config import get_logger
@@ -642,3 +645,42 @@ def get_services_status():
     status["price_stream"] = _get_price_stream_status()
 
     return jsonify(status)
+
+
+# ── Railway deployment restart ───────────────────────────────────────────────
+# Restarts the Railway deployment this backend runs on, without rebuilding.
+# The Railway API token and deployment ID live in env vars (set in Railway);
+# the app never sees the token. If either is unset the endpoint reports
+# "not configured" instead of failing — the app shows that as an error and
+# the server keeps running normally.
+
+RAILWAY_GRAPHQL_URL = "https://backboard.railway.com/graphql/v2"
+
+
+@bp.route("/admin/restart-server", methods=["POST"])
+def restart_server():
+    token = os.environ.get("RAILWAY_API_TOKEN")
+    deployment_id = os.environ.get("RAILWAY_DEPLOYMENT_ID")
+    if not token or not deployment_id:
+        return jsonify({"success": False, "error": "server restart not configured"}), 503
+
+    query = "mutation { deploymentRestart(id: %s) }" % json.dumps(deployment_id)
+    try:
+        resp = requests.post(
+            RAILWAY_GRAPHQL_URL,
+            headers={"Authorization": "Bearer %s" % token, "Content-Type": "application/json"},
+            json={"query": query},
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        logger.error("[admin/restart-server] Railway request failed: %s", exc)
+        return jsonify({"success": False, "error": "could not reach Railway: %s" % exc}), 502
+    if resp.status_code != 200:
+        logger.error("[admin/restart-server] Railway HTTP %s", resp.status_code)
+        return jsonify({"success": False, "error": "Railway returned HTTP %s" % resp.status_code}), 502
+    payload = resp.json()
+    if payload.get("errors"):
+        logger.error("[admin/restart-server] Railway errors: %s", payload["errors"])
+        return jsonify({"success": False, "error": "Railway rejected the restart request"}), 502
+    logger.info("[admin/restart-server] deployment restart requested")
+    return jsonify({"success": True, "message": "Server restart requested — the backend will be back in about a minute."})
