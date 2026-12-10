@@ -122,7 +122,8 @@ const DashboardScreen = () => {
   // Position sections render in global-mode order — the active account
   // first. Only modes with open positions render, in that order.
   const { mode: accountMode } = useAccountMode();
-  const orderedPositionModes = (accountMode === 'paper' ? ['paper', 'live'] : ['live', 'paper']) as const;
+  const orderedPositionModes: readonly ('live' | 'paper')[] =
+    accountMode === 'paper' ? ['paper', 'live'] : ['live', 'paper'];
   const visiblePositionModes = orderedPositionModes.filter(
     (m) => (m === 'live' ? livePositions : paperPositions).filteredPositions.length > 0,
   );

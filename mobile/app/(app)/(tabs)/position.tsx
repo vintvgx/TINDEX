@@ -69,7 +69,8 @@ export default function PositionScreen({ embedded = false }: Props) {
     [filteredPositions],
   );
 
-  const toggleMode = () => setMode(m => (m === 'live' ? 'paper' : 'live'));
+  // The global setter takes a plain value, not a useState-style updater.
+  const toggleMode = () => setMode(mode === 'live' ? 'paper' : 'live');
 
   // Home (embedded): live AND paper together — the active mode's positions
   // first — with each card badged LIVE/PAPER, instead of a toggle between
