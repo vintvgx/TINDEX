@@ -8,6 +8,7 @@ import { router, useLocalSearchParams } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { useThemeColors } from '@/lib/useColorScheme';
 import { useLiveEquity } from '@/hooks/queries/strategy/useLiveEquity';
+import { useAccountMode } from '@/hooks/useAccountMode';
 import { useLivePositionsData, type UseLivePositionsDataResult } from '@/common/components/strategy/LivePositionsSection';
 import { BriefPositionsBody } from '@/common/components/home/BriefPositionsBody';
 import { useTabNavHeight } from '@/common/components/ui/TabNavBar';
@@ -24,7 +25,8 @@ interface Props {
 
 export default function PositionScreen({ embedded = false }: Props) {
   const colors = useThemeColors();
-  const [mode, setMode] = useState<'live' | 'paper'>('live');
+  // The mode is the global account mode (useAccountMode, default Paper).
+  const { mode, setMode } = useAccountMode();
   // The 0.7 tab bar floats over this screen — clear its full height.
   const tabBarHeight = useTabNavHeight() + 12;
 
@@ -69,8 +71,9 @@ export default function PositionScreen({ embedded = false }: Props) {
 
   const toggleMode = () => setMode(m => (m === 'live' ? 'paper' : 'live'));
 
-  // Home (embedded): live AND paper together — live first — with each card
-  // badged LIVE/PAPER, instead of a toggle between the two lists.
+  // Home (embedded): live AND paper together — the active mode's positions
+  // first — with each card badged LIVE/PAPER, instead of a toggle between
+  // the two lists.
   const liveSide = useLivePositionsData('live');
   const paperSide = useLivePositionsData('paper');
   // The hook returns a fresh object every render, so fan-out callbacks must
@@ -88,14 +91,18 @@ export default function PositionScreen({ embedded = false }: Props) {
   }, [liveSetShowHidden, paperSetShowHidden]);
   const combinedData: UseLivePositionsDataResult = useMemo(() => ({
     isLoading: liveSide.isLoading || paperSide.isLoading,
-    filteredPositions: [...liveSide.filteredPositions, ...paperSide.filteredPositions],
-    displayedPositions: [...liveSide.displayedPositions, ...paperSide.displayedPositions],
+    filteredPositions: mode === 'paper'
+      ? [...paperSide.filteredPositions, ...liveSide.filteredPositions]
+      : [...liveSide.filteredPositions, ...paperSide.filteredPositions],
+    displayedPositions: mode === 'paper'
+      ? [...paperSide.displayedPositions, ...liveSide.displayedPositions]
+      : [...liveSide.displayedPositions, ...paperSide.displayedPositions],
     hiddenCount: liveSide.hiddenCount + paperSide.hiddenCount,
     showHidden: liveSide.showHidden,
     setShowHidden: combinedSetShowHidden,
     liveByStrategy: { ...liveSide.liveByStrategy, ...paperSide.liveByStrategy },
     handleLiveUpdate: combinedHandleLiveUpdate,
-  }), [liveSide, paperSide, combinedSetShowHidden, combinedHandleLiveUpdate]);
+  }), [liveSide, paperSide, combinedSetShowHidden, combinedHandleLiveUpdate, mode]);
 
   const positionsBody = (
     <BriefPositionsBody

@@ -1,7 +1,11 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import type { AccountMode } from '@/hooks/useAccountMode';
 
-export type AccountMode = 'live' | 'paper';
+// Canonical mode type lives in the global useAccountMode hook; re-exported
+// here so existing `import { ..., type AccountMode } from '.../LiveModeToggle'`
+// call sites keep working.
+export type { AccountMode };
 
 interface Props {
   mode: AccountMode;

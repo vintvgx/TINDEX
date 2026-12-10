@@ -35,6 +35,7 @@ import { computeOrbRangeFromHistory } from '@/common/utils/orb/computeOrbRangeFr
 import { useMarketStream } from '@/hooks/useMarketStream';
 import { useChartLiveStream } from '@/hooks/queries/ticker/useChartLiveStream';
 import { useChartPriceSource } from '@/hooks/useChartPriceSource';
+import { useAccountMode } from '@/hooks/useAccountMode';
 import { useUserORBFollows, setTickerORBFollow, invalidateORBFollowQueries } from '@/hooks/mutations/ticker/tickerORB';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLivePositionsData } from '@/common/components/strategy/LivePositionsSection';
@@ -111,6 +112,9 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
   // (alphabetical). Each ticker appears once, at its highest tier. ──────
   const allLive = useLivePositionsData('live', undefined, active);
   const allPaper = useLivePositionsData('paper', undefined, active);
+  // Global account mode (default Paper) — the per-ticker positions panel
+  // lists the active mode's trades first.
+  const { mode: accountMode } = useAccountMode();
   const { data: follows } = useUserORBFollows();
   const { data: allKeyLevels } = useKeyLevels(undefined, active);
 
@@ -392,8 +396,8 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
   }, [period, historyData?.session_lines, colors.textSecondary, colors.text, colors.accent]);
 
   // ── Positions panel — collapsed by default, expands on tap. No more
-  // Paper/Live toggle: both are always shown together for this ticker, live
-  // trades first (they're the more urgent ones), followed by paper — each
+  // Paper/Live toggle: both are always shown together for this ticker, the
+  // active mode's trades first, followed by the other account — each
   // already sorted by trade horizon within its own group. Built directly
   // from allLive/allPaper (already fetched, ticker-unfiltered, at the top
   // of this component) rather than a second pair of useLivePositionsData
@@ -425,7 +429,10 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
   const positionsData: UseLivePositionsDataResult = useMemo(() => {
     const forTicker = (list: typeof allLive.filteredPositions) =>
       list.filter(p => p.ticker.toUpperCase() === activeTicker);
-    const combined = [...forTicker(allLive.filteredPositions), ...forTicker(allPaper.filteredPositions)];
+    // Active mode's trades first (global account mode, default Paper).
+    const first = accountMode === 'paper' ? allPaper : allLive;
+    const second = accountMode === 'paper' ? allLive : allPaper;
+    const combined = [...forTicker(first.filteredPositions), ...forTicker(second.filteredPositions)];
     const hidden = combined.filter(p => isHidden(positionHideKey(p)));
     const visible = combined.filter(p => !isHidden(positionHideKey(p)));
     return {
@@ -440,7 +447,7 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
     };
   }, [
     allLive.filteredPositions, allPaper.filteredPositions, allLive.isLoading, allPaper.isLoading,
-    activeTicker, isHidden, showHidden, liveByStrategy, handlePositionLiveUpdate,
+    activeTicker, isHidden, showHidden, liveByStrategy, handlePositionLiveUpdate, accountMode,
   ]);
 
   // ── Chart trade overlay (Trade Mode) ───────────────────────────────

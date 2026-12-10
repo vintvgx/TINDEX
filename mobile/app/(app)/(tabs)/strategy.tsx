@@ -25,7 +25,8 @@ import { SimulationModal } from '@/common/components/strategy/SimulationModal';
 import { ProfileGuideModal } from '@/common/components/strategy/ProfileGuideModal';
 import { StrategyDetailModal } from '@/common/components/strategy/StrategyDetailModal';
 import { RUNNER_MODE_LABEL } from '@/common/utils/strategy/runnerModeLabel';
-import { LiveModeToggle, type AccountMode } from '@/common/components/strategy/LiveModeToggle';
+import { LiveModeToggle } from '@/common/components/strategy/LiveModeToggle';
+import { useAccountMode } from '@/hooks/useAccountMode';
 import { OrbHubHealthBanner } from '@/common/components/strategy/OrbHubHealthBanner';
 import { ImmediateTradePanel } from '@/common/components/strategy/ImmediateTradePanel';
 import { LimitSellSheet } from '@/common/components/strategy/LimitSellSheet';
@@ -212,9 +213,11 @@ export default function StrategyScreen({ embedded = false }: StrategyScreenProps
 
   // Decoupled LIVE/PAPER view — everything below (positions, strategies,
   // today's results, the account card) is scoped to one account at a time
-  // instead of mixing real and paper money together. Defaults to LIVE since
-  // that's where actual capital is at risk.
-  const [accountMode, setAccountMode] = useState<AccountMode>('live');
+  // instead of mixing real and paper money together. The view mode is the
+  // global account mode (useAccountMode, default Paper) — this is only a
+  // display filter, not the per-strategy trading mode (config.paper_mode,
+  // whose switch to Live keeps its own destructive confirmation).
+  const { mode: accountMode, setMode: setAccountMode } = useAccountMode();
   const wantPaper = accountMode === 'paper';
 
   const tickerOptions = useMemo(() => {

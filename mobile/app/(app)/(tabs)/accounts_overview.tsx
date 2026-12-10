@@ -12,7 +12,8 @@ import { usePnlSummary, type PnlSummary, type PnlPeriod } from '@/hooks/queries/
 import { useAccountValueDisplay } from '@/hooks/queries/strategy/useAccountValueDisplay';
 import { StatPill } from '@/common/components/ui/StatPill';
 import { useLivePositionsData, LivePositionsBody } from '@/common/components/strategy/LivePositionsSection';
-import { LiveModeToggle, type AccountMode } from '@/common/components/strategy/LiveModeToggle';
+import { LiveModeToggle } from '@/common/components/strategy/LiveModeToggle';
+import { useAccountMode } from '@/hooks/useAccountMode';
 
 type Period = 'today' | 'week' | 'month' | 'ytd' | 'all';
 
@@ -49,7 +50,8 @@ export default function AccountsScreen({ embedded = false }: Props) {
   const [manualRefreshing, setManualRefreshing] = useState(false);
   // Live Positions section (bottom of this screen) — decoupled from `period`
   // above, same as position.tsx/strategy.tsx's own account-mode toggle.
-  const [positionsMode, setPositionsMode] = useState<AccountMode>('live');
+  // The mode is the global account mode (useAccountMode, default Paper).
+  const { mode: positionsMode, setMode: setPositionsMode } = useAccountMode();
   const positionsData = useLivePositionsData(positionsMode);
   const positionsCounts = {
     live:  useLivePositionsData('live').filteredPositions.length,

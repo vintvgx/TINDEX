@@ -20,6 +20,7 @@ import { AddReviewNoteModal } from '@/common/components/review/AddReviewNoteModa
 import { ReviewNoteActionModal } from '@/common/components/review/ReviewNoteActionModal';
 import { useToast } from '@/common/components/ui/Toast';
 import { LiveModeToggle, type AccountMode } from '@/common/components/strategy/LiveModeToggle';
+import { useAccountMode } from '@/hooks/useAccountMode';
 import { MarketDigestModal } from '@/common/components/digest/MarketDigestModal';
 import { MUSE_BRIEF_PREVIEW } from '@/common/components/digest/museBriefPreview';
 import { useMarketDigest, useMarketDigestList, fetchMarketDigest } from '@/hooks/queries/digest/useMarketDigest';
@@ -76,9 +77,9 @@ export default function DailyReviewScreen() {
   const [modalDate, setModalDate] = useState<string | null>(null);
   const [generatingDate, setGeneratingDate] = useState<string | null>(null);
   // Reviews are fully decoupled per account — a day can have a live review,
-  // a paper review, both, or neither. Default live: "especially my live
-  // strategies" is the primary thing being tracked; paper is for testing.
-  const [mode, setMode] = useState<AccountMode>('live');
+  // a paper review, both, or neither. The mode is the global account mode
+  // (useAccountMode, default Paper).
+  const { mode, setMode } = useAccountMode();
   const paperMode = mode === 'paper';
 
   // Deep-link from a notification tap (see NotificationNavigationService) —

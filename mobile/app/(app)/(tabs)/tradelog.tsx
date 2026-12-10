@@ -17,7 +17,8 @@ import { useStrategySessionState } from '@/hooks/queries/strategy/useStrategySes
 import { useAlpacaAccountsHistory } from '@/hooks/queries/strategy/useAlpacaAccounts';
 import { usePnlSummary } from '@/hooks/queries/strategy/usePnlSummary';
 import { useReconcileTrades } from '@/hooks/mutations/strategy/useReconcileTrades';
-import { LiveModeToggle, type AccountMode } from '@/common/components/strategy/LiveModeToggle';
+import { LiveModeToggle } from '@/common/components/strategy/LiveModeToggle';
+import { useAccountMode } from '@/hooks/useAccountMode';
 import type { ORBTrade, StrategyPerformance, RatingBreakdownItem, DebugLogEntry, DebugLevel } from '@/common/types/strategy';
 import { TradeDetailV2 } from '@/common/components/strategy/TradeDetailV2';
 import { avgExitPremium, finalCloseLabel, fmtEtClock, fmtPremium } from '@/lib/tradeLogV2';
@@ -69,7 +70,7 @@ export default function TradeLogScreen({ embedded = false }: Props) {
   const toast = useToast();
   const [tab, setTab]               = useState<Tab>('log');
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [mode, setMode]             = useState<AccountMode>('live');
+  const { mode, setMode } = useAccountMode(); // global account mode (default Paper)
   const [range, setRange]           = useState<TimeRange>('TODAY');
   const [refreshing, setRefreshing] = useState(false);
 

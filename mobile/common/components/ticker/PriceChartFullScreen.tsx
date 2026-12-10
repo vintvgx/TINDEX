@@ -27,6 +27,7 @@ import { OptionsPositioningPanel } from '@/common/components/ticker/brief/Ticker
 import { ChartTechnicalsStrip } from '@/common/components/ticker/ChartTechnicals';
 import { useChartSettings } from '@/common/components/ticker/useChartSettings';
 import { useChartDisplayPrefs } from '@/hooks/useChartDisplayPrefs';
+import { useAccountMode } from '@/hooks/useAccountMode';
 
 interface PriceChartFullScreenProps {
   visible: boolean;
@@ -183,7 +184,8 @@ export const PriceChartFullScreen: React.FC<PriceChartFullScreenProps> = ({
   })();
 
   // Open contracts for this ticker, below the chart — see LivePositionsSection.
-  const [contractsMode, setContractsMode] = useState<'live' | 'paper'>('live');
+  // The mode is the global account mode (useAccountMode, default Paper).
+  const { mode: contractsMode, setMode: setContractsMode } = useAccountMode();
   const positionsData = useLivePositionsData(contractsMode, ticker);
   const contractsCounts = {
     live:  useLivePositionsData('live', ticker).filteredPositions.length,

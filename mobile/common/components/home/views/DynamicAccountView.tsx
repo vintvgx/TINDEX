@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect } from 'react';
 import { View, Text, ScrollView, TouchableOpacity, StyleSheet } from 'react-native';
 import { useThemeColors } from '@/lib/useColorScheme';
 import { useAlpacaBothAccounts } from '@/hooks/queries/strategy/useAlpacaAccounts';
 import { usePnlSummary, type PnlPeriod } from '@/hooks/queries/strategy/usePnlSummary';
 import { useStrategyPerformance } from '@/hooks/queries/strategy/useStrategyStats';
 import { useLiveEquity } from '@/hooks/queries/strategy/useLiveEquity';
+import { useAccountMode } from '@/hooks/useAccountMode';
 import { ValueSkeleton } from '@/common/components/ui/ValueSkeleton';
 
 const money = (v: number | null | undefined) =>
@@ -31,7 +32,9 @@ export function accountAvailableFunds(acct: { options_buying_power?: number; ava
  */
 export function DynamicAccountView() {
   const colors = useThemeColors();
-  const [mode, setMode] = useState<'live' | 'paper'>('live');
+  // The mode is the global account mode (useAccountMode, default Paper) —
+  // the toggle below flips every number on this card, app-wide.
+  const { mode, setMode } = useAccountMode();
 
   const { data: accounts, isLoading } = useAlpacaBothAccounts();
   const { data: pnl } = usePnlSummary(mode);
