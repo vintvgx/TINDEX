@@ -26,7 +26,15 @@ export interface ChartTapeInfo {
    *  it instead of the raw daily verdict `signal`, with the other lens as a
    *  labelled second pill whenever the two disagree. */
   lens?: ChartTapeLens | null;
+  /** Price still loading — the tape shows a skeleton for the price.
+   *  Distinct from `updating`: this is about the headline number, not
+   *  the candles. */
   loading: boolean;
+  /** Chart catch-up in flight (away-gap candles being fetched, or the
+   *  post-foreground hold until the first fresh tick). The tape's live
+   *  dot becomes a spinner while this is true and settles back into
+   *  the solid dot when it clears — the chart is live and accurate. */
+  updating?: boolean;
   /** In the Morning Brief — the tape shows an "MB" tag by the symbol. */
   brief?: boolean;
   /** Tapping the signal pill — the Charts tab opens that ticker's contracts. */
