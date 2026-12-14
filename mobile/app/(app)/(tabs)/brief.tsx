@@ -858,7 +858,9 @@ function Empty({ colors, icon, text }: any) {
 function scoreColor(score: number, colors: any): string {
   if (score >= 9) return colors.error;
   if (score >= 7) return colors.warning;
-  if (score >= 4) return colors.accent;
+  // textSecondary, not accent: accent is off-white in dark theme and the
+  // badge text is white — 4-6 scores were white-on-white.
+  if (score >= 4) return colors.textSecondary;
   return colors.textTertiary;
 }
 
