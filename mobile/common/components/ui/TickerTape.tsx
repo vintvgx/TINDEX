@@ -132,19 +132,29 @@ function SellStatusLine({ status, colors }: { status: SellStatus; colors: Return
 }
 
 /**
- * The tape's live dot in chart mode. While the chart is catching up
- * (away-gap candles fetching, or the post-foreground hold until the
- * first fresh tick) the dot is a spinner; when the catch-up clears,
- * the spinner contracts and fades as the solid dot grows through it —
- * one object settling into "live and accurate", not a swap. The
- * settled dot (and the spinner) keep orbDotColor, so the ORB hub
- * health meaning is continuous through the morph.
+ * The tape's live dot in chart mode. Three states, in priority order:
+ *  - updating: a spinner while the chart catches up (away-gap candles
+ *    fetching, the post-foreground hold until the first fresh tick, or
+ *    a stale-recovery reload). When it clears, the spinner contracts
+ *    and fades as the solid dot grows through it — one object settling
+ *    into "live and accurate", not a swap.
+ *  - stale: bars no longer match the market and recovery isn't
+ *    actively healing them — a solid amber dot with a slow pulse.
+ *    Green must mean the candles on screen are the market (Dec 14,
+ *    2026: bars froze ~25 min under a green dot).
+ *  - settled: the solid dot. It (and the spinner) keep orbDotColor,
+ *    so the ORB hub health meaning is continuous through the morph.
  *
- * The layout box is exactly styles.liveDot in both states — the
+ * The layout box is exactly styles.liveDot in every state — the
  * spinner is centered on it and overflows visually — so the symbol
  * and price never shift when it toggles.
  */
-function LiveDotIndicator({ updating, dotColor }: { updating: boolean; dotColor: string }) {
+function LiveDotIndicator({ updating, stale, dotColor, staleColor }: {
+  updating: boolean;
+  stale: boolean;
+  dotColor: string;
+  staleColor: string;
+}) {
   // 0 = spinner (updating), 1 = settled dot. Starts at the correct end
   // so mounting mid-state doesn't animate.
   const settle = useRef(new Animated.Value(updating ? 0 : 1)).current;
@@ -172,15 +182,46 @@ function LiveDotIndicator({ updating, dotColor }: { updating: boolean; dotColor:
     return () => anim.stop();
   }, [updating, settle]);
 
+  // Amber only shows once the spinner is done — while a recovery reload
+  // runs, `updating` outranks `stale` and the dot spins. The crossfade
+  // (green layer out, amber layer in) keeps heal/stale flips from
+  // popping; the pulse is a slow scale breathing, ~1.6s cycle.
+  const showStale = stale && !updating;
+  const staleFade = useRef(new Animated.Value(showStale ? 1 : 0)).current;
+  const pulse = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const fade = Animated.timing(staleFade, {
+      toValue: showStale ? 1 : 0,
+      duration: 350,
+      easing: Easing.out(Easing.quad),
+      useNativeDriver: true,
+    });
+    fade.start();
+    if (!showStale) return () => fade.stop();
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(pulse, {
+        toValue: 0.82, duration: 800, easing: Easing.inOut(Easing.quad), useNativeDriver: true,
+      }),
+      Animated.timing(pulse, {
+        toValue: 1, duration: 800, easing: Easing.inOut(Easing.quad), useNativeDriver: true,
+      }),
+    ]));
+    loop.start();
+    return () => { fade.stop(); loop.stop(); };
+  }, [showStale, staleFade, pulse]);
+
   const spinnerOpacity = settle.interpolate({ inputRange: [0, 0.6], outputRange: [1, 0], extrapolate: 'clamp' });
   const spinnerScale = settle.interpolate({ inputRange: [0, 1], outputRange: [0.7, 0.4] });
   const dotOpacity = settle.interpolate({ inputRange: [0.35, 1], outputRange: [0, 1], extrapolate: 'clamp' });
   const dotScale = settle.interpolate({ inputRange: [0, 0.7, 1], outputRange: [0.3, 1.12, 1] });
+  const settledOpacity = Animated.multiply(dotOpacity, Animated.subtract(1, staleFade));
+  const staleOpacity = Animated.multiply(dotOpacity, staleFade);
+  const staleScale = Animated.multiply(dotScale, pulse);
 
   return (
     <View
       style={styles.liveDot}
-      accessibilityLabel={updating ? 'Chart updating' : 'Chart live'}
+      accessibilityLabel={updating ? 'Chart updating' : stale ? 'Chart data stale' : 'Chart live'}
     >
       <Animated.View
         pointerEvents="none"
@@ -190,7 +231,11 @@ function LiveDotIndicator({ updating, dotColor }: { updating: boolean; dotColor:
       </Animated.View>
       <Animated.View
         pointerEvents="none"
-        style={[styles.liveDotSolid, { backgroundColor: dotColor, opacity: dotOpacity, transform: [{ scale: dotScale }] }]}
+        style={[styles.liveDotSolid, { backgroundColor: dotColor, opacity: settledOpacity, transform: [{ scale: dotScale }] }]}
+      />
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.liveDotSolid, { backgroundColor: staleColor, opacity: staleOpacity, transform: [{ scale: staleScale }] }]}
       />
     </View>
   );
@@ -502,10 +547,17 @@ export function TickerTape() {
         accessibilityLabel={showChartInfo ? `Ticker tape: ${chartInfo?.ticker}` : `Ticker tape: ${mode.label}. Tap to change, hold for live account summary.`}
       >
         {showChartInfo ? (
-          /* Chart mode: the dot doubles as the catch-up indicator — it
-             spins while the chart updates, then settles into the solid
-             dot. Marquee mode keeps the plain health dot. */
-          <LiveDotIndicator updating={chartInfo?.updating ?? false} dotColor={orbDotColor} />
+          /* Chart mode: the dot doubles as the chart-accuracy indicator
+             — it spins while the chart updates/recovers, pulses amber
+             while bars are stale, and settles green only when the
+             candles are the market. Marquee mode keeps the plain
+             health dot. */
+          <LiveDotIndicator
+            updating={chartInfo?.updating ?? false}
+            stale={chartInfo?.stale ?? false}
+            dotColor={orbDotColor}
+            staleColor={colors.warning}
+          />
         ) : (
           <View style={[styles.liveDot, { backgroundColor: orbDotColor }]} />
         )}

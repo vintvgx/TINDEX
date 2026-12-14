@@ -1082,7 +1082,8 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
             tapeSignal={tapeSignal}
             tapeLens={tapeLens}
             tapeLoading={tickerLoading && !stockData}
-            tapeUpdating={lazyHistory.catchingUp || legacyCatchingUp || awaitingFreshAfterForeground}
+            tapeUpdating={lazyHistory.catchingUp || lazyHistory.recovering || legacyCatchingUp || awaitingFreshAfterForeground}
+            tapeStale={lazyHistory.stale}
             onSignalPress={openContracts}
             onTickerPress={openSearch}
             setTapeInfo={setTapeInfo}
@@ -1308,7 +1309,7 @@ const TAPE_PUBLISH_MS = 1_000;
  * Alpaca connection falls back instantly) or the last REST snapshot.
  */
 function ChartLivePane({
-  ticker, stockData, tapeActive, streamActive = true, tapeSignal, tapeLens, tapeLoading, tapeUpdating, onSignalPress, onTickerPress, setTapeInfo, renderChart,
+  ticker, stockData, tapeActive, streamActive = true, tapeSignal, tapeLens, tapeLoading, tapeUpdating, tapeStale, onSignalPress, onTickerPress, setTapeInfo, renderChart,
   isBrief = false, onStreamFresh,
 }: {
   ticker: string;
@@ -1324,6 +1325,10 @@ function ChartLivePane({
   /** Chart catch-up in flight — the tape's live dot spins while true
    *  and settles back into the solid dot when it clears. */
   tapeUpdating: boolean;
+  /** Bars stale and not actively recovering — the tape's live dot goes
+   *  amber instead of green. Lazy (TV) chart only; the legacy engine
+   *  has no staleness signal and never sets this. */
+  tapeStale: boolean;
   onSignalPress: () => void;
   onTickerPress: () => void;
   setTapeInfo: (info: ChartTapeInfo | null) => void;
@@ -1398,12 +1403,13 @@ function ChartLivePane({
       lens: tapeLens,
       loading: tapeLoading,
       updating: tapeUpdating,
+      stale: tapeStale,
       brief: isBrief,
       onSignalPress,
       onTickerPress,
     });
     return () => setTapeInfo(null);
-  }, [tapeActive, ticker, tapePrice, tapeSignal, tapeLens, tapeLoading, tapeUpdating, isBrief, onSignalPress, onTickerPress, setTapeInfo]);
+  }, [tapeActive, ticker, tapePrice, tapeSignal, tapeLens, tapeLoading, tapeUpdating, tapeStale, isBrief, onSignalPress, onTickerPress, setTapeInfo]);
 
   return <>{renderChart({ streamPrice, streamPriceAt, resolvedLivePrice, displayPositive })}</>;
 }
