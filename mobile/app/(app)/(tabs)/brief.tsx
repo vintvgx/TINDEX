@@ -11,7 +11,7 @@ import {
   useRemoveTrackedName, useTrackedNames, useUpdateBriefingSettings,
 } from '@/hooks/queries/brief/useBriefingV2';
 import type {
-  BriefingCheckpoint, BriefingDailyItem, BriefingNewsItem,
+  BriefingCheckpoint, BriefingDailyItem, BriefingHolding, BriefingNewsItem,
   BriefingSwapWatch, TrackedNameKind,
 } from '@/common/types/briefing';
 
@@ -101,16 +101,23 @@ export default function BriefingScreen({ embedded = false }: Props) {
         </View>
       )}
 
-      <View style={[styles.segmented, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+      {/* Header C underline sub-tabs (Kareem's pick, Dec 14): smaller and
+          right-aligned under the ORB pager's underline tabs — one
+          typographic system instead of two stacked pill menus. */}
+      <View style={styles.subTabs}>
         {VIEWS.map(v => (
           <TouchableOpacity
             key={v.key}
             onPress={() => setView(v.key)}
-            style={[styles.segment, view === v.key && { backgroundColor: colors.accent }]}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: view === v.key }}
+            style={[styles.subTab, {
+              borderBottomColor: view === v.key ? colors.accent : 'transparent',
+            }]}
           >
             <Text style={{
-              color: view === v.key ? colors.accentForeground : colors.textSecondary,
-              fontWeight: '700', fontSize: 13,
+              color: view === v.key ? colors.text : colors.textTertiary,
+              fontWeight: view === v.key ? '700' : '600', fontSize: 12.5,
             }}>
               {v.label}
             </Text>
@@ -131,7 +138,7 @@ export default function BriefingScreen({ embedded = false }: Props) {
             scrollRef={scrollRef} onHighlightDone={() => setHighlightId(null)} />
         )}
         {view === 'settings' && (
-          <SettingsView colors={colors} settings={settings} tracked={tracked} />
+          <SettingsView colors={colors} settings={settings} tracked={tracked} daily={daily} />
         )}
         <View style={{ height: 60 }} />
       </ScrollView>
@@ -243,34 +250,26 @@ function DailyView({ colors, daily, tracked }: any) {
           )}
 
           <Section colors={colors} title="Holdings">
+            <Text style={[styles.small, { color: colors.textTertiary }]}>{VERDICT_LEGEND}</Text>
             {payload.holdings.length === 0 ? (
               <Text style={[styles.small, { color: colors.textSecondary }]}>No holdings in this Daily.</Text>
-            ) : (showAllHoldings ? payload.holdings : payload.holdings.slice(0, 5)).map((h: any) => (
+            ) : (showAllHoldings ? payload.holdings : payload.holdings.slice(0, 5)).map((h: BriefingHolding) => (
               <View key={h.ticker} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
                 <View style={styles.rowBetween}>
-                  <Text style={[styles.ticker, { color: colors.text }]}>
-                    {h.ticker}
-                    {h.price != null && (
-                      <Text style={{ color: colors.textSecondary, fontWeight: '500' }}>
-                        {'  '}${h.price.toFixed(2)}
-                      </Text>
-                    )}
-                  </Text>
-                  {h.day_change_pct != null && (
-                    <Text style={[styles.mono, { color: pctColor(h.day_change_pct, colors), fontWeight: '700' }]}>
-                      {fmtPct(h.day_change_pct)}
-                    </Text>
-                  )}
+                  <View style={styles.tickerRow}>
+                    <Text style={[styles.ticker, { color: colors.text }]}>{h.ticker}</Text>
+                    {h.thesis_status ? <ThesisChip colors={colors} status={h.thesis_status} /> : null}
+                  </View>
+                  <VerdictChip colors={colors} verdict={h.verdict} confluence={h.confluence} />
                 </View>
                 <View style={styles.rowBetween}>
-                  {h.thesis_status ? <ThesisChip colors={colors} status={h.thesis_status} /> : <View />}
-                  {h.week_change_pct != null && (
-                    <Text style={[styles.small, { color: colors.textTertiary }]}>
-                      {fmtPct(h.week_change_pct)} this week
-                    </Text>
-                  )}
+                  <AvgPriceLine colors={colors} avgCost={h.avg_cost} price={h.price} />
+                  <DirectionText colors={colors} holding={h} />
                 </View>
-                {h.note ? (
+                {h.why ? (
+                  <Text style={[styles.small, { color: colors.textSecondary }]}>{h.why}</Text>
+                ) : null}
+                {h.note && h.note !== h.why ? (
                   <Text style={[styles.small, { color: colors.textSecondary }]}>{h.note}</Text>
                 ) : null}
               </View>
@@ -292,9 +291,12 @@ function DailyView({ colors, daily, tracked }: any) {
           {swapWatch.map((s, i) => (
             <View key={i} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
               <View style={styles.rowBetween}>
-                <Text style={[styles.ticker, { color: colors.text }]}>
-                  {s.holding_ticker} <Text style={{ color: colors.accent }}>→</Text> {s.candidate_ticker}
-                </Text>
+                <View style={styles.tickerRow}>
+                  <Text style={[styles.ticker, { color: colors.text }]}>
+                    {s.holding_ticker} <Text style={{ color: colors.accent }}>→</Text> {s.candidate_ticker}
+                  </Text>
+                  <VerdictChip colors={colors} verdict={s.verdict} confluence={s.confluence} />
+                </View>
                 {(s.holding_day_change_pct != null || s.candidate_day_change_pct != null) && (
                   <Text style={[styles.small, { color: colors.textSecondary }]}>
                     {s.holding_day_change_pct != null && (
@@ -315,7 +317,10 @@ function DailyView({ colors, daily, tracked }: any) {
                 || s.candidate_since_start_pct != null) && (
                 <SinceStartRow colors={colors} swap={s} />
               )}
-              {s.reasoning ? (
+              {s.why ? (
+                <Text style={[styles.small, { color: colors.textSecondary }]}>{s.why}</Text>
+              ) : null}
+              {s.reasoning && s.reasoning !== s.why ? (
                 <Text style={[styles.small, { color: colors.textSecondary }]}>{s.reasoning}</Text>
               ) : null}
               {s.caveat ? (
@@ -516,7 +521,7 @@ function NewsView({ colors, news, highlightId, scrollRef, onHighlightDone }: any
 
 // ── Settings ────────────────────────────────────────────────────────────────
 
-function SettingsView({ colors, settings, tracked }: any) {
+function SettingsView({ colors, settings, tracked, daily }: any) {
   const update = useUpdateBriefingSettings();
   const addName = useAddTrackedName();
   const removeName = useRemoveTrackedName();
@@ -538,6 +543,16 @@ function SettingsView({ colors, settings, tracked }: any) {
 
   const holdings = (tracked.data ?? []).filter((t: any) => t.kind === 'holding');
   const candidates = (tracked.data ?? []).filter((t: any) => t.kind === 'swap_candidate');
+  // Rich row data (avg/price/direction/H-B-S) comes from the latest Daily
+  // payload by ticker; before the first Daily the rows render as before.
+  const dailyPayload = daily?.data?.payload;
+  const holdingData = new Map<string, BriefingHolding>(
+    (dailyPayload?.holdings ?? []).map((h: BriefingHolding) => [h.ticker, h]),
+  );
+  const candidateData = new Map<string, BriefingSwapWatch>(
+    (dailyPayload?.swap_watch ?? []).map(
+      (sw: BriefingSwapWatch) => [sw.candidate_ticker, sw]),
+  );
 
   return (
     <View style={{ gap: 14 }}>
@@ -595,9 +610,13 @@ function SettingsView({ colors, settings, tracked }: any) {
           <Loading colors={colors} text="Loading tracked names…" />
         ) : (
           <>
+            {dailyPayload && (
+              <Text style={[styles.small, { color: colors.textTertiary }]}>{VERDICT_LEGEND}</Text>
+            )}
             <Text style={[styles.small, { color: colors.textTertiary }]}>Holdings</Text>
             {holdings.map((t: any) => (
               <TrackedRow key={`h-${t.ticker}`} colors={colors} name={t}
+                data={holdingData.get(t.ticker)}
                 onRemove={() => removeName.mutate({ ticker: t.ticker, kind: 'holding' })} />
             ))}
             <Text style={[styles.small, { color: colors.textTertiary, marginTop: 6 }]}>
@@ -605,6 +624,7 @@ function SettingsView({ colors, settings, tracked }: any) {
             </Text>
             {candidates.map((t: any) => (
               <TrackedRow key={`s-${t.ticker}`} colors={colors} name={t}
+                data={candidateData.get(t.ticker)}
                 onRemove={() => removeName.mutate({ ticker: t.ticker, kind: 'swap_candidate' })} />
             ))}
           </>
@@ -676,22 +696,34 @@ function SettingsView({ colors, settings, tracked }: any) {
   );
 }
 
-function TrackedRow({ colors, name, onRemove }: any) {
+function TrackedRow({ colors, name, data, onRemove }: any) {
   return (
     <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
       <View style={styles.rowBetween}>
-        <Text style={[styles.ticker, { color: colors.text }]}>
-          {name.ticker}
-          {name.replaces_ticker ? (
-            <Text style={{ color: colors.textSecondary, fontWeight: '500' }}>
-              {'  '}replaces {name.replaces_ticker}
-            </Text>
-          ) : null}
-        </Text>
+        <View style={styles.tickerRow}>
+          <Text style={[styles.ticker, { color: colors.text }]}>
+            {name.ticker}
+            {name.replaces_ticker ? (
+              <Text style={{ color: colors.textSecondary, fontWeight: '500' }}>
+                {'  '}replaces {name.replaces_ticker}
+              </Text>
+            ) : null}
+          </Text>
+          <VerdictChip colors={colors} verdict={data?.verdict} confluence={data?.confluence} />
+        </View>
         <TouchableOpacity onPress={onRemove} hitSlop={10}>
           <Ionicons name="trash-outline" size={17} color={colors.textTertiary} />
         </TouchableOpacity>
       </View>
+      {data && (data.avg_cost != null || data.price != null || data.direction) ? (
+        <View style={styles.rowBetween}>
+          <AvgPriceLine colors={colors} avgCost={data.avg_cost} price={data.price} />
+          <DirectionText colors={colors} holding={data} />
+        </View>
+      ) : null}
+      {data?.why ? (
+        <Text style={[styles.small, { color: colors.textSecondary }]}>{data.why}</Text>
+      ) : null}
       {name.start_price != null && (
         <Text style={[styles.small, { color: colors.textTertiary }]}>
           Scoreboard start ${name.start_price}
@@ -765,6 +797,102 @@ function Section({ colors, title, children }: any) {
       {children}
     </View>
   );
+}
+
+const VERDICT_LEGEND =
+  'H/B/S = Hold/Buy/Sell, score = how imperative (checkpoints, news, '
+  + 'price vs avg, swap gap) — not probability.';
+
+/**
+ * H/B/S confluence chip, "H 7/10" exactly. B = success tint, S = error
+ * tint, H = neutral; tint deepens with the score. Renders nothing when
+ * the payload carries no (valid) verdict — old Dailies stay clean.
+ */
+function VerdictChip({ colors, verdict, confluence }: {
+  colors: any; verdict?: string; confluence?: number;
+}) {
+  if ((verdict !== 'H' && verdict !== 'B' && verdict !== 'S')
+      || confluence == null || confluence < 1 || confluence > 10) {
+    return null;
+  }
+  const color = verdict === 'B' ? colors.success
+    : verdict === 'S' ? colors.error : colors.textSecondary;
+  const alpha = Math.round((0.08 + confluence * 0.02) * 255)
+    .toString(16).padStart(2, '0');
+  return (
+    <View style={[styles.verdictChip, {
+      backgroundColor: verdict === 'H' && confluence <= 3
+        ? colors.surfaceTertiary : color + alpha,
+      borderColor: color + '66',
+    }]}>
+      <Text style={[styles.verdictChipText, { color }]}>
+        {verdict} {confluence}/10
+      </Text>
+    </View>
+  );
+}
+
+/** "avg 9.72 → 3.73  −62% vs avg" mono; price only when avg is unknown. */
+function AvgPriceLine({ colors, avgCost, price }: {
+  colors: any; avgCost?: number | null; price?: number;
+}) {
+  if (price == null) return <View />;
+  if (avgCost == null || avgCost <= 0) {
+    return (
+      <Text style={[styles.mono, styles.small, { color: colors.textSecondary }]}>
+        ${fmtPrice(price)}
+      </Text>
+    );
+  }
+  const vsAvg = (price / avgCost - 1) * 100;
+  return (
+    <Text style={[styles.mono, styles.small, { color: colors.textSecondary }]}>
+      avg {fmtPrice(avgCost)} → {fmtPrice(price)}
+      <Text style={{ color: pctColor(vsAvg, colors), fontWeight: '700' }}>
+        {'  '}{fmtPct(vsAvg)} vs avg
+      </Text>
+    </Text>
+  );
+}
+
+/** Direction arrow + label + day %; falls back to bare day/week change. */
+function DirectionText({ colors, holding }: { colors: any; holding: any }) {
+  const dayPct = holding.day_pct ?? holding.day_change_pct;
+  if (holding.direction) {
+    const arrow = holding.direction === 'rising' ? '↗'
+      : holding.direction === 'falling' ? '↘' : '→';
+    const color = holding.direction === 'rising' ? colors.success
+      : holding.direction === 'falling' ? colors.error : colors.textTertiary;
+    return (
+      <Text style={[styles.small, { color }]}>
+        {arrow} {holding.direction_label ?? holding.direction}
+        {dayPct != null && (
+          <Text style={{ fontWeight: '700' }}>{'  '}{fmtPct(dayPct)}</Text>
+        )}
+      </Text>
+    );
+  }
+  if (dayPct != null) {
+    return (
+      <Text style={[styles.mono, { color: pctColor(dayPct, colors), fontWeight: '700', fontSize: 12 }]}>
+        {fmtPct(dayPct)}
+      </Text>
+    );
+  }
+  if (holding.week_change_pct != null) {
+    return (
+      <Text style={[styles.small, { color: colors.textTertiary }]}>
+        {fmtPct(holding.week_change_pct)} this week
+      </Text>
+    );
+  }
+  return <View />;
+}
+
+function fmtPrice(n: number): string {
+  return n.toLocaleString(undefined, {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  });
 }
 
 function ScoreBadge({ colors, score }: { colors: any; score: number }) {
@@ -904,8 +1032,8 @@ const styles = StyleSheet.create({
   mono: { fontFamily: 'Menlo' },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth },
   title: { fontSize: 20, fontWeight: '700' },
-  segmented: { flexDirection: 'row', marginHorizontal: 16, marginTop: 12, borderRadius: 10, borderWidth: 1, padding: 3, gap: 3 },
-  segment: { flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: 8 },
+  subTabs: { flexDirection: 'row', justifyContent: 'flex-end', gap: 20, paddingHorizontal: 16, marginTop: 2 },
+  subTab: { paddingTop: 8, paddingBottom: 7, borderBottomWidth: 2 },
   content: { padding: 16, gap: 14 },
   card: { borderRadius: 12, borderWidth: 1, padding: 14, gap: 8 },
   cardLabel: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
@@ -921,6 +1049,8 @@ const styles = StyleSheet.create({
   scoreBadge: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   scoreBadgeText: { color: '#fff', fontSize: 11, fontWeight: '800', fontFamily: 'Menlo' },
   thesisChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  verdictChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  verdictChipText: { fontSize: 11, fontWeight: '800', fontFamily: 'Menlo' },
   tickerRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   priceMoveChip: { flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   upcomingRow: { flexDirection: 'row', gap: 12, alignItems: 'baseline', paddingVertical: 2 },

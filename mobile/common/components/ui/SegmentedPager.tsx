@@ -21,9 +21,12 @@ interface Props {
 }
 
 /**
- * Shared swipeable "top tabs" pager — Astor-style pill segment row + real
- * swipe-gesture paging (react-native-tab-view). Used identically by the Home,
- * ORB, and Accounts bottom tabs to page between their sub-screens.
+ * Shared swipeable "top tabs" pager — slim text tabs with an animated
+ * underline indicator (Header C, Kareem's pick Dec 14, 2026, replacing the
+ * pill segment row) + real swipe-gesture paging (react-native-tab-view).
+ * Used identically by the ORB and Accounts bottom tabs to page between
+ * their sub-screens, so the header reads as one typographic system
+ * app-wide instead of stacked pill menus.
  */
 export function SegmentedPager({ routes, renderScene, activeKey, onIndexChange }: Props) {
   const colors = useThemeColors();
@@ -56,14 +59,14 @@ export function SegmentedPager({ routes, renderScene, activeKey, onIndexChange }
       lazyPreloadDistance={1}
       renderScene={({ route }) => <>{renderScene(route.key)}</>}
       renderTabBar={props => (
-        <PillTabBar {...props} colors={colors} onSelect={handleIndexChange} />
+        <UnderlineTabBar {...props} colors={colors} onSelect={handleIndexChange} />
       )}
       style={{ backgroundColor: colors.background }}
     />
   );
 }
 
-function PillTabBar({
+function UnderlineTabBar({
   navigationState, position, colors, onSelect,
 }: SceneRendererProps & {
   navigationState: NavigationState<SegmentedPagerRoute>;
@@ -75,7 +78,7 @@ function PillTabBar({
   const segmentWidth = count > 0 ? rowWidth / count : 0;
 
   // `position` tracks the swipe continuously (e.g. 1.35 mid-swipe between
-  // pages 1 and 2) — interpolating it directly is what makes the highlight
+  // pages 1 and 2) — interpolating it directly is what makes the underline
   // slide in real time with the gesture instead of snapping at release.
   const translateX = position.interpolate({
     inputRange: navigationState.routes.map((_, i) => i),
@@ -84,42 +87,46 @@ function PillTabBar({
 
   return (
     <View style={[styles.wrap, { borderBottomColor: colors.border }]}>
-      <View style={[styles.pillRow, { backgroundColor: colors.card, borderColor: colors.border }]}>
-        <View
-          style={styles.pillRowInner}
-          onLayout={e => setRowWidth(e.nativeEvent.layout.width)}
-        >
-          {segmentWidth > 0 && (
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                styles.activeHighlight,
-                { width: segmentWidth, backgroundColor: colors.accent, transform: [{ translateX }] },
-              ]}
-            />
-          )}
-          {navigationState.routes.map((route, i) => {
-            const active = i === navigationState.index;
-            return (
-              <TouchableOpacity
-                key={route.key}
-                onPress={() => onSelect(i)}
-                activeOpacity={0.8}
-                style={styles.pill}
+      <View
+        style={styles.tabRow}
+        onLayout={e => setRowWidth(e.nativeEvent.layout.width)}
+      >
+        {navigationState.routes.map((route, i) => {
+          const active = i === navigationState.index;
+          return (
+            <TouchableOpacity
+              key={route.key}
+              onPress={() => onSelect(i)}
+              activeOpacity={0.8}
+              style={styles.tab}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
+            >
+              <Text
+                style={[
+                  styles.tabText,
+                  { color: active ? colors.text : colors.textTertiary, fontWeight: active ? '700' : '600' },
+                ]}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.75}
               >
-                <Text
-                  style={[
-                    styles.pillText,
-                    { color: active ? colors.iconButton ?? '#fff' : colors.tabBarInactive, fontWeight: active ? '700' : '600' },
-                  ]}
-                  numberOfLines={1}
-                >
-                  {route.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
+                {route.label}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+        {segmentWidth > 0 && (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.underlineTrack,
+              { width: segmentWidth, transform: [{ translateX }] },
+            ]}
+          >
+            <View style={[styles.underline, { backgroundColor: colors.accent }]} />
+          </Animated.View>
+        )}
       </View>
     </View>
   );
@@ -128,35 +135,34 @@ function PillTabBar({
 const styles = StyleSheet.create({
   wrap: {
     paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  pillRow: {
-    borderRadius: 100,
-    borderWidth: 1,
-    padding: 3,
-  },
-  // No padding/gap — each pill is exactly rowWidth/count wide and contiguous,
-  // so `index * segmentWidth` lines up exactly with the animated highlight.
-  pillRowInner: {
+  // No padding/gap — each tab is exactly rowWidth/count wide and contiguous,
+  // so `index * segmentWidth` lines up exactly with the animated underline.
+  tabRow: {
     flexDirection: 'row',
   },
-  activeHighlight: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    borderRadius: 100,
-  },
-  pill: {
+  tab: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 8,
-    borderRadius: 100,
+    paddingTop: 12,
+    paddingBottom: 10,
+    paddingHorizontal: 2,
   },
-  pillText: {
+  tabText: {
     fontSize: 13,
+  },
+  // Full-segment track sliding with the swipe; the visible bar is inset so
+  // neighbouring tabs don't read as one continuous line.
+  underlineTrack: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    paddingHorizontal: 12,
+  },
+  underline: {
+    height: 2,
+    borderRadius: 1,
   },
 });
