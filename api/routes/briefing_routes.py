@@ -1,0 +1,436 @@
+"""
+Briefing v2 routes ("Your Book", 0.8.16) — holdings Daily + scored news.
+
+  GET    /briefing/settings          threshold / quiet hours / daily time
+  PUT    /briefing/settings          partial update (app Settings view)
+  GET    /briefing/tracked-names     holdings + Swap Watch candidates
+  POST   /briefing/tracked-names     add/update one {ticker, kind, ...}
+  DELETE /briefing/tracked-names     {ticker, kind} (or /<ticker>?kind=)
+  POST   /briefing/news              ingest one scored item (Muse key) —
+                                     >= threshold pushes (9-10 CRITICAL,
+                                     7-8 GENERAL, quiet-hours hold for
+                                     7-8), < threshold becomes a Daily
+                                     note. Deduped on dedupe_key.
+  GET    /briefing/news              feed, newest first
+  POST   /briefing/daily             publish a Daily (Muse key)
+  GET    /briefing/daily             latest Daily (null until first one)
+
+Ingest/publish auth mirrors POST /muse/market-digest/publish: shared
+secret in MUSE_API_KEY via X-Muse-Key / Bearer. The app-facing reads
+and settings writes follow the other app routes (no per-request auth).
+v1 brief/digest endpoints are untouched; cutover is a later PR.
+"""
+
+import hashlib
+import hmac
+import os
+import re
+from datetime import date, datetime, timezone
+
+import pytz
+from flask import Blueprint, jsonify, request
+
+from log.logging_config import get_logger
+from services.briefing.routing import (
+    DEFAULT_DAILY_TIME, DEFAULT_QUIET_END, DEFAULT_QUIET_START,
+    DEFAULT_THRESHOLD, parse_time, route_news,
+)
+from services.supabase.supabase_service import get_supabase_service
+
+logger = get_logger(__name__)
+bp = Blueprint("briefing", __name__, url_prefix="/briefing")
+
+ET = pytz.timezone("America/New_York")
+_TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,10}$")
+_KINDS = ("holding", "swap_candidate")
+
+_DEFAULT_SETTINGS = {
+    "pertinence_threshold": DEFAULT_THRESHOLD,
+    "quiet_hours_start": DEFAULT_QUIET_START.strftime("%H:%M"),
+    "quiet_hours_end": DEFAULT_QUIET_END.strftime("%H:%M"),
+    "daily_time": DEFAULT_DAILY_TIME.strftime("%H:%M"),
+}
+
+# Read fallback before the 20261214 migration is applied, so the Brief
+# tab shows the seeded book instead of an error. Writes still fail
+# loudly until the tables exist. Mirrors the migration seed.
+_SEED_TRACKED = [
+    {"ticker": t, "kind": "holding", "replaces_ticker": None,
+     "reasoning": None, "active": True}
+    for t in ("IREN", "NBIS", "ONDS", "OCGN", "DRAM", "NCLD", "JEPQ",
+              "VOO", "NVDA", "SPCX", "JNJ")
+] + [
+    {"ticker": "SLS", "kind": "swap_candidate", "replaces_ticker": "OCGN",
+     "reasoning": "SLS already won its binary (REGAL Phase 3); OCGN still fights the Nasdaq cure clock. Caveat: +770% in 12 months — not cheap.",
+     "active": True},
+    {"ticker": "AAPL", "kind": "swap_candidate", "replaces_ticker": "NVDA",
+     "reasoning": "Conviction was Jensen; Jensen became the risk. AAPL is the boring house (Services, FCF, buybacks). Caveat: ~38x earnings.",
+     "active": True},
+    {"ticker": "AVAV", "kind": "swap_candidate", "replaces_ticker": "ONDS",
+     "reasoning": "Record quarter, $2.0B funded backlog, profitable vs ONDS' unproven margins. Caveat: +34% in a week, FCF negative.",
+     "active": True},
+    {"ticker": "VST", "kind": "swap_candidate", "replaces_ticker": "IREN",
+     "reasoning": "Own the power, not the promise: operating generation into AI demand, ~15x earnings. Caveat: −20% YTD, cyclical.",
+     "active": True},
+    {"ticker": "MU", "kind": "swap_candidate", "replaces_ticker": "DRAM",
+     "reasoning": "DRAM is a 0.65%/yr wrapper ~74% three stocks; MU direct at ~11x, HBM leader. Caveat: +170% YTD, memory cycle.",
+     "active": True},
+]
+
+
+def _sb():
+    return get_supabase_service().client
+
+
+def _ok(data, status=200):
+    return jsonify({"success": True, "data": data}), status
+
+
+def _err(message, status=400):
+    return jsonify({"success": False, "error": message}), status
+
+
+def _require_muse_key():
+    """Same contract as routes/muse.py. Returns an error response or None."""
+    expected = os.getenv("MUSE_API_KEY", "")
+    if not expected:
+        return _err("Muse API is disabled — MUSE_API_KEY is not set on the server", 503)
+    provided = request.headers.get("X-Muse-Key", "").strip()
+    if not provided:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            provided = auth.removeprefix("Bearer ").strip()
+    if not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
+        logger.warning("[briefing] rejected %s — bad or missing key", request.path)
+        return _err("Invalid or missing Muse API key", 401)
+    return None
+
+
+def _settings_row() -> dict:
+    """Current settings, normalized to HH:MM strings. Falls back to
+    defaults when the table is missing/unseeded (pre-migration)."""
+    try:
+        rows = (_sb().table("briefing_settings").select("*")
+                .eq("id", 1).limit(1).execute().data or [])
+    except Exception as e:
+        logger.warning("[briefing] settings read failed, using defaults: %s", e)
+        rows = []
+    if not rows:
+        return dict(_DEFAULT_SETTINGS)
+    row = rows[0]
+    return {
+        "pertinence_threshold": int(row.get("pertinence_threshold") or DEFAULT_THRESHOLD),
+        "quiet_hours_start": parse_time(row.get("quiet_hours_start"), DEFAULT_QUIET_START).strftime("%H:%M"),
+        "quiet_hours_end": parse_time(row.get("quiet_hours_end"), DEFAULT_QUIET_END).strftime("%H:%M"),
+        "daily_time": parse_time(row.get("daily_time"), DEFAULT_DAILY_TIME).strftime("%H:%M"),
+    }
+
+
+# ── Settings ────────────────────────────────────────────────────────────────
+
+@bp.route("/settings", methods=["GET"])
+def get_settings():
+    return _ok(_settings_row())
+
+
+@bp.route("/settings", methods=["PUT"])
+def put_settings():
+    body = request.get_json(silent=True) or {}
+    update = {}
+    if "pertinence_threshold" in body:
+        v = body["pertinence_threshold"]
+        if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 10:
+            return _err("pertinence_threshold must be an integer 1-10")
+        update["pertinence_threshold"] = v
+    for key in ("quiet_hours_start", "quiet_hours_end", "daily_time"):
+        if key in body:
+            raw = str(body[key]).strip()
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", raw):
+                return _err(f"{key} must be HH:MM (24h)")
+            update[key] = raw
+    if not update:
+        return _err("no settings fields to update")
+    update["updated_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        _sb().table("briefing_settings").upsert(
+            {"id": 1, **update}, on_conflict="id").execute()
+    except Exception as e:
+        logger.error("[briefing] settings update failed: %s", e, exc_info=True)
+        return _err(f"failed to save settings: {e}", 500)
+    return _ok(_settings_row())
+
+
+# ── Tracked names ───────────────────────────────────────────────────────────
+
+@bp.route("/tracked-names", methods=["GET"])
+def list_tracked_names():
+    try:
+        rows = (_sb().table("briefing_tracked_names").select("*")
+                .eq("active", True).order("kind").order("ticker")
+                .execute().data or [])
+    except Exception as e:
+        logger.warning("[briefing] tracked-names read failed, using seed: %s", e)
+        rows = [dict(r) for r in _SEED_TRACKED]
+    return _ok(rows)
+
+
+@bp.route("/tracked-names", methods=["POST"])
+def upsert_tracked_name():
+    body = request.get_json(silent=True) or {}
+    ticker = (body.get("ticker") or "").strip().upper()
+    kind = (body.get("kind") or "holding").strip().lower()
+    if not _TICKER_RE.match(ticker):
+        return _err("ticker is required (1-10 chars, A-Z 0-9 . -)")
+    if kind not in _KINDS:
+        return _err(f"kind must be one of {_KINDS}")
+    replaces = (body.get("replaces_ticker") or "").strip().upper() or None
+    if replaces and not _TICKER_RE.match(replaces):
+        return _err("replaces_ticker is not a valid ticker")
+    row = {
+        "ticker": ticker,
+        "kind": kind,
+        "replaces_ticker": replaces,
+        "reasoning": (body.get("reasoning") or "").strip() or None,
+        "active": bool(body.get("active", True)),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        saved = (_sb().table("briefing_tracked_names")
+                 .upsert(row, on_conflict="ticker,kind").execute().data or [])
+    except Exception as e:
+        logger.error("[briefing] tracked-name upsert failed: %s", e, exc_info=True)
+        return _err(f"failed to save tracked name: {e}", 500)
+    return _ok(saved[0] if saved else row)
+
+
+def _delete_tracked(ticker: str, kind: str):
+    ticker = (ticker or "").strip().upper()
+    kind = (kind or "holding").strip().lower()
+    if not _TICKER_RE.match(ticker):
+        return _err("ticker is required")
+    if kind not in _KINDS:
+        return _err(f"kind must be one of {_KINDS}")
+    try:
+        # Soft-delete: history (news items) keeps its ticker context and
+        # re-adding is an upsert away.
+        _sb().table("briefing_tracked_names").update(
+            {"active": False,
+             "updated_at": datetime.now(timezone.utc).isoformat()}
+        ).eq("ticker", ticker).eq("kind", kind).execute()
+    except Exception as e:
+        logger.error("[briefing] tracked-name delete failed: %s", e, exc_info=True)
+        return _err(f"failed to remove tracked name: {e}", 500)
+    return _ok({"ticker": ticker, "kind": kind, "active": False})
+
+
+@bp.route("/tracked-names", methods=["DELETE"])
+def delete_tracked_name():
+    body = request.get_json(silent=True) or {}
+    return _delete_tracked(body.get("ticker") or request.args.get("ticker", ""),
+                           body.get("kind") or request.args.get("kind", "holding"))
+
+
+@bp.route("/tracked-names/<ticker>", methods=["DELETE"])
+def delete_tracked_name_path(ticker):
+    return _delete_tracked(ticker, request.args.get("kind", "holding"))
+
+
+# ── News ────────────────────────────────────────────────────────────────────
+
+def _dedupe_key(ticker: str, headline: str, provided) -> str:
+    if provided and str(provided).strip():
+        return str(provided).strip()[:200]
+    normalized = re.sub(r"\W+", " ", headline.lower()).strip()
+    return hashlib.sha256(f"{ticker}:{normalized}".encode()).hexdigest()
+
+
+_notifier = None
+
+
+def _dispatch_push(item: dict, tier: str):
+    """Enqueue the push through StrategyNotifier's tier hierarchy
+    (alert_router is zone-alert-specific; the hierarchy lives in the
+    notifier). Raises on failure so the caller can hold the item."""
+    global _notifier
+    if _notifier is None:
+        from services.strategy.notifier import StrategyNotifier
+        _notifier = StrategyNotifier(_sb())
+    _notifier.notify_briefing_news(
+        ticker=item["ticker"], headline=item["headline"],
+        score=item["score"], tier=tier,
+        user_id=os.getenv("MUSE_USER_ID", "") or None,
+        data={"news_item_id": item.get("id"), "url": item.get("url")},
+    )
+
+
+@bp.route("/news", methods=["POST"])
+def ingest_news():
+    denied = _require_muse_key()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    ticker = (body.get("ticker") or "").strip().upper()
+    headline = (body.get("headline") or "").strip()
+    score = body.get("score")
+    if not _TICKER_RE.match(ticker):
+        return _err("ticker is required (1-10 chars, A-Z 0-9 . -)")
+    if not headline:
+        return _err("headline is required")
+    if isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 10:
+        return _err("score must be an integer 1-10")
+
+    settings = _settings_row()
+    decision = route_news(
+        score,
+        threshold=settings["pertinence_threshold"],
+        quiet_start=parse_time(settings["quiet_hours_start"], DEFAULT_QUIET_START),
+        quiet_end=parse_time(settings["quiet_hours_end"], DEFAULT_QUIET_END),
+        now=datetime.now(ET),
+    )
+    row = {
+        "ticker": ticker,
+        "headline": headline,
+        "source": (body.get("source") or "").strip() or None,
+        "url": (body.get("url") or "").strip() or None,
+        "score": score,
+        "rationale": (body.get("rationale") or "").strip() or None,
+        "notified": decision.notified,
+        "held": decision.held,
+        "in_daily": decision.in_daily,
+        "dedupe_key": _dedupe_key(ticker, headline, body.get("dedupe_key")),
+        "published_at": body.get("published_at") or None,
+    }
+    try:
+        saved = _sb().table("briefing_news_items").insert(row).execute().data or []
+    except Exception as e:
+        # Unique dedupe_key → same story already ingested. Return the
+        # existing row instead of erroring; the watcher may re-see a
+        # story from another source on the next sweep.
+        try:
+            existing = (_sb().table("briefing_news_items").select("*")
+                        .eq("dedupe_key", row["dedupe_key"]).limit(1)
+                        .execute().data or [])
+        except Exception:
+            existing = []
+        if existing:
+            return _ok({"outcome": "duplicate", "item": existing[0]})
+        logger.error("[briefing] news insert failed: %s", e, exc_info=True)
+        return _err(f"failed to store news item: {e}", 500)
+
+    item = saved[0] if saved else row
+    outcome = decision.outcome
+    if decision.notified:
+        try:
+            _dispatch_push(item, decision.tier)
+        except Exception as e:
+            # Push never enqueued — don't claim notified. Hold it for
+            # the Daily's attention section instead of losing it.
+            logger.error("[briefing] push dispatch failed for %s: %s",
+                         ticker, e, exc_info=True)
+            outcome = "held"
+            item = {**item, "notified": False, "held": True, "in_daily": True}
+            try:
+                _sb().table("briefing_news_items").update(
+                    {"notified": False, "held": True, "in_daily": True}
+                ).eq("id", item["id"]).execute()
+            except Exception:
+                logger.warning("[briefing] held-state update failed", exc_info=True)
+    return _ok({"outcome": outcome, "tier": decision.tier, "item": item},
+               status=201)
+
+
+@bp.route("/news", methods=["GET"])
+def list_news():
+    try:
+        limit = max(1, min(int(request.args.get("limit", 50)), 200))
+    except ValueError:
+        return _err("limit must be an integer")
+    try:
+        q = (_sb().table("briefing_news_items").select("*")
+             .order("created_at", desc=True).limit(limit))
+        ticker = (request.args.get("ticker") or "").strip().upper()
+        if ticker:
+            q = q.eq("ticker", ticker)
+        rows = q.execute().data or []
+    except Exception as e:
+        logger.warning("[briefing] news read failed, returning empty: %s", e)
+        rows = []
+    return _ok(rows)
+
+
+# ── Daily ───────────────────────────────────────────────────────────────────
+
+_DAILY_LIST_KEYS = ("attention", "holdings", "swap_watch", "upcoming", "notes")
+
+
+@bp.route("/daily", methods=["POST"])
+def publish_daily():
+    denied = _require_muse_key()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    payload = body.get("payload")
+    if not isinstance(payload, dict):
+        return _err("payload must be a JSON object")
+    if "portfolio" in payload and not isinstance(payload["portfolio"], dict):
+        return _err("payload.portfolio must be an object")
+    for key in _DAILY_LIST_KEYS:
+        if key in payload and not isinstance(payload[key], list):
+            return _err(f"payload.{key} must be an array")
+    payload = {
+        "version": payload.get("version", "briefing-v2"),
+        "portfolio": payload.get("portfolio") or {},
+        **{key: payload.get(key) or [] for key in _DAILY_LIST_KEYS},
+        **({"macro": payload["macro"]} if payload.get("macro") else {}),
+    }
+    raw_date = body.get("date")
+    try:
+        daily_date = date.fromisoformat(raw_date) if raw_date else datetime.now(ET).date()
+    except ValueError:
+        return _err(f"Invalid date: {raw_date}")
+    silent = bool(body.get("silent", False))
+    try:
+        saved = (_sb().table("briefing_dailies").upsert({
+            "date": str(daily_date),
+            "payload": payload,
+            "published_at": datetime.now(timezone.utc).isoformat(),
+        }, on_conflict="date").execute().data or [])
+    except Exception as e:
+        logger.error("[briefing] daily publish failed: %s", e, exc_info=True)
+        return _err(f"failed to publish daily: {e}", 500)
+
+    # The generator names the notes/held items this Daily consumed;
+    # clear their queue flags so they don't repeat tomorrow.
+    consumed = body.get("consumed_news_ids") or []
+    if isinstance(consumed, list) and consumed:
+        try:
+            (_sb().table("briefing_news_items")
+             .update({"in_daily": False, "held": False})
+             .in_("id", [str(i) for i in consumed]).execute())
+        except Exception as e:
+            logger.warning("[briefing] consumed-notes clear failed: %s", e)
+
+    if not silent:
+        try:
+            global _notifier
+            if _notifier is None:
+                from services.strategy.notifier import StrategyNotifier
+                _notifier = StrategyNotifier(_sb())
+            _notifier.notify_briefing_daily(
+                str(daily_date),
+                user_id=os.getenv("MUSE_USER_ID", "") or None)
+        except Exception as e:
+            logger.warning("[briefing] daily push failed (non-fatal): %s", e)
+    return _ok({"date": str(daily_date), "silent": silent,
+                "daily": saved[0] if saved else None})
+
+
+@bp.route("/daily", methods=["GET"])
+def latest_daily():
+    try:
+        rows = (_sb().table("briefing_dailies").select("*")
+                .order("date", desc=True).limit(1).execute().data or [])
+    except Exception as e:
+        logger.warning("[briefing] daily read failed, returning null: %s", e)
+        rows = []
+    return _ok(rows[0] if rows else None)

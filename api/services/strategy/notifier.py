@@ -778,6 +778,41 @@ class StrategyNotifier:
             tier=TIER_INFO, event_type="market_digest_ready",
         )
 
+    def notify_briefing_news(self, ticker: str, headline: str, score: int,
+                             tier: str, user_id: str | None = None,
+                             data: dict | None = None):
+        """
+        Briefing v2 pertinent news (0.8.16) — a scored story on a holding
+        or Swap Watch candidate cleared the pertinence threshold. Tier is
+        decided by services/briefing/routing.py: 9-10 CRITICAL (never
+        gated, retried, delivery-logged), 7-8 GENERAL (toggleable).
+        Tapping opens the Brief tab's News view.
+        """
+        self._dispatch(
+            title=f"{ticker} · {score}/10",
+            body=headline,
+            data={"type": "briefing_news", "screen": "brief",
+                  "section": "news", "ticker": ticker, "score": score,
+                  **(data or {})},
+            priority=P_OPERATIONAL if tier == TIER_CRITICAL else P_MARKET,
+            tier=tier, event_type="briefing_news",
+            user_ids=[user_id] if user_id else None,
+        )
+
+    def notify_briefing_daily(self, daily_date: str,
+                              user_id: str | None = None):
+        """Briefing v2 Daily published — INFO tier, like the old digest
+        ready push. Tapping opens the Brief tab's Daily view."""
+        self._dispatch(
+            title="☀️ Your Book is ready",
+            body="Holdings, Swap Watch, and what needs your attention.",
+            data={"type": "briefing_daily", "screen": "brief",
+                  "section": "daily", "daily_date": daily_date},
+            priority=P_INFO,
+            tier=TIER_INFO, event_type="briefing_daily_ready",
+            user_ids=[user_id] if user_id else None,
+        )
+
     def notify_thesis_ready(self, ticker: str, user_id: str):
         """
         Bandit published the investing thesis this user asked for (Invest
