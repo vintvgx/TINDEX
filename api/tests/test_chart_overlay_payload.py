@@ -42,6 +42,11 @@ def test_live_payload_carries_overlay_fields():
     eng = _engine()
     eng._overlay_realized_pnl = 71.4
     eng._overlay_delta = -0.42
+    # A delta in production always carries its source + stamp (entry seed
+    # or refresh); without them it is not a fresh real delta and the
+    # estimated fallback would stand in (2026-12-14).
+    eng._overlay_delta_source = "entry"
+    eng._overlay_delta_at = _time_mod.monotonic()
     p = json.loads(eng._build_price_payload())
     assert p["pnl"] == pytest.approx(84.0)             # unchanged: unrealized on remaining
     assert p["realized_pnl"] == pytest.approx(71.4)
@@ -218,3 +223,196 @@ def test_cascade_peak_not_restored_when_runner_only():
     row = {"tp1_price": 1.378, "tp2_price": 1.96}
     assert eng._seed_restored_cascade_peak(row, [], 1.19) is None
     assert em._cascade_peak is None
+
+
+# ── No-delta fallback (2026-12-14): estimated delta + 30s greeks retry ──
+# Entry chain carried no greeks, every 300s refresh missed, lines vanished
+# for the whole trade. Now: estimate from the live premium (labelled),
+# retry greeks every 30s until a real delta lands. Display only.
+
+import time as _time_mod
+from datetime import date as _date, timedelta as _td
+
+from services.utils.black_scholes import (  # noqa: E402
+    black_scholes_delta, black_scholes_price, estimated_delta,
+    implied_volatility,
+)
+
+
+def _wait_inflight(eng, timeout=2.0):
+    end = _time_mod.time() + timeout
+    while _time_mod.time() < end and eng._overlay_delta_inflight:
+        _time_mod.sleep(0.02)
+    _time_mod.sleep(0.05)
+
+
+def _future_put_symbol(strike=758):
+    exp = _date.today() + _td(days=1)
+    return f"SPY{exp:%y%m%d}P{strike * 1000:08d}"
+
+
+def _real_refresh(eng):
+    eng._maybe_refresh_overlay_delta = oe.ORBEngine._maybe_refresh_overlay_delta.__get__(eng, oe.ORBEngine)
+
+
+def test_bs_delta_known_values_and_signs():
+    # Textbook: S=K=100, T=1, sigma=0.2, r=0.05 -> d1=0.35.
+    assert black_scholes_delta(100, 100, 1, 0.2, 0.05, "CALL") == pytest.approx(0.6368, abs=1e-4)
+    assert black_scholes_delta(100, 100, 1, 0.2, 0.05, "PUT") == pytest.approx(-0.3632, abs=1e-4)
+    price = black_scholes_price(100, 100, 1, 0.2, 0.05, "CALL")
+    assert price == pytest.approx(10.4506, abs=1e-4)
+    assert implied_volatility(price, 100, 100, 1, 0.05, "CALL") == pytest.approx(0.2, abs=1e-6)
+
+
+def test_estimated_delta_atm_0dte_and_dec14_shape():
+    # ATM 0DTE call, ~4h left: delta ~0.50 whatever the premium implies.
+    d = estimated_delta(spot=705, strike=705, premium=2.0,
+                        years_to_expiry=4 / (365 * 24), option_type="CALL")
+    assert d == pytest.approx(0.50, abs=0.02)
+    # 2026-12-14 shape: SPY 702.95, 705P at $3.17, ~4h to close -> ITM put.
+    d = estimated_delta(spot=702.95, strike=705, premium=3.17,
+                        years_to_expiry=4.1 / (365 * 24), option_type="PUT")
+    assert -0.75 < d < -0.55
+
+
+def test_estimated_delta_clamps_and_missing_inputs():
+    deep_otm = estimated_delta(spot=100, strike=150, premium=0.01,
+                               years_to_expiry=1 / 365, option_type="CALL")
+    assert deep_otm == pytest.approx(0.01)
+    deep_itm = estimated_delta(spot=100, strike=150, premium=50.0,
+                               years_to_expiry=1 / 365, option_type="PUT")
+    assert deep_itm == pytest.approx(-0.99)
+    assert estimated_delta(spot=0, strike=705, premium=3.0,
+                           years_to_expiry=0.01, option_type="PUT") is None
+    assert estimated_delta(spot=705, strike=705, premium=0,
+                           years_to_expiry=0.01, option_type="PUT") is None
+
+
+def test_payload_estimates_delta_when_no_greeks():
+    eng = _engine()
+    eng.contract_symbol = _future_put_symbol()
+    eng._overlay_delta, eng._overlay_delta_source = None, None
+    eng._overlay_delta_at = eng._overlay_delta_try_at = 0.0
+    p = json.loads(eng._build_price_payload())
+    assert p["delta"] is not None and p["delta"] < 0          # PUT sign
+    assert p["delta_source"] == "estimated"
+    assert p["delta_age_s"] == 0.0
+    # Premium rungs project to stock prices off the estimate.
+    assert any(r.get("stock_price") is not None
+               for r in p["tp_ladder"] if r.get("premium") is not None)
+
+
+def test_payload_fresh_real_delta_not_overwritten_by_estimate():
+    eng = _engine()
+    eng.contract_symbol = _future_put_symbol()
+    eng._overlay_delta, eng._overlay_delta_source = -0.42, "entry"
+    eng._overlay_delta_at = _time_mod.monotonic()
+    p = json.loads(eng._build_price_payload())
+    assert p["delta"] == -0.42 and p["delta_source"] == "entry"
+
+
+def test_payload_stale_real_delta_falls_back_to_estimate():
+    eng = _engine()
+    eng.contract_symbol = _future_put_symbol()
+    eng._overlay_delta, eng._overlay_delta_source = -0.42, "snapshot"
+    eng._overlay_delta_at = _time_mod.monotonic() - (oe.OVERLAY_DELTA_STALE_S + 60)
+    p = json.loads(eng._build_price_payload())
+    assert p["delta_source"] == "estimated" and p["delta"] < 0
+
+
+def test_payload_no_anchor_stays_no_delta():
+    eng = _engine()
+    eng.contract_symbol = _future_put_symbol()
+    eng._overlay_delta, eng._overlay_delta_source = None, None
+    eng._last_underlying_price = None
+    p = json.loads(eng._build_price_payload())
+    assert p["delta"] is None and p["delta_source"] is None
+
+
+def test_real_delta_replaces_estimate_on_refresh():
+    eng = _engine()
+    eng.contract_symbol = _future_put_symbol()
+    eng._overlay_delta, eng._overlay_delta_source = None, None
+    eng._overlay_delta_at = eng._overlay_delta_try_at = 0.0
+    p = json.loads(eng._build_price_payload())
+    assert p["delta_source"] == "estimated"
+    _real_refresh(eng)
+    client = MagicMock()
+    client.get_option_snapshot.return_value = {eng.contract_symbol: _Snap(-0.42)}
+    eng.option_client = client
+    eng._overlay_delta_try_at = 0.0
+    eng._maybe_refresh_overlay_delta()
+    _wait_inflight(eng)
+    assert eng._overlay_delta == pytest.approx(-0.42)
+    assert eng._overlay_delta_source == "snapshot"
+    p = json.loads(eng._build_price_payload())
+    assert p["delta"] == -0.42 and p["delta_source"] == "snapshot"
+
+
+def test_retry_cadence_30s_while_no_real_delta(caplog):
+    eng = _engine()
+    _real_refresh(eng)
+    eng._overlay_delta, eng._overlay_delta_source = None, None
+    eng._overlay_delta_at = 0.0
+    client = MagicMock()
+    client.get_option_snapshot.return_value = {eng.contract_symbol: _Snap(None)}
+    client.get_option_chain.return_value = {eng.contract_symbol: _Snap(None)}
+    eng.option_client = client
+
+    # 29s since last attempt: too soon, no fetch.
+    eng._overlay_delta_try_at = _time_mod.monotonic() - 29
+    eng._maybe_refresh_overlay_delta()
+    assert client.get_option_snapshot.call_count == 0
+
+    # 31s: retry fires; total miss logs reasons at warning level.
+    eng._overlay_delta_try_at = _time_mod.monotonic() - 31
+    with caplog.at_level("WARNING", logger="services.strategy.orb_engine"):
+        eng._maybe_refresh_overlay_delta()
+        _wait_inflight(eng)
+    assert client.get_option_snapshot.call_count == 1
+    assert eng._overlay_delta is None
+    assert "snapshot: no greeks" in caplog.text
+    assert "chain: no greeks" in caplog.text
+    assert "retrying greeks in 30s" in caplog.text
+
+    # Attempt stamped: an immediate re-call does not hammer.
+    eng._maybe_refresh_overlay_delta()
+    assert client.get_option_snapshot.call_count == 1
+
+
+def test_refresh_cadence_300s_once_real_delta_fresh():
+    eng = _engine()
+    _real_refresh(eng)
+    eng._overlay_delta, eng._overlay_delta_source = -0.42, "snapshot"
+    eng._overlay_delta_at = _time_mod.monotonic()
+    client = MagicMock()
+    client.get_option_snapshot.return_value = {eng.contract_symbol: _Snap(-0.40)}
+    eng.option_client = client
+
+    eng._overlay_delta_try_at = _time_mod.monotonic() - 31
+    eng._maybe_refresh_overlay_delta()
+    assert client.get_option_snapshot.call_count == 0     # 300s cadence
+
+    eng._overlay_delta_try_at = _time_mod.monotonic() - 301
+    eng._maybe_refresh_overlay_delta()
+    _wait_inflight(eng)
+    assert client.get_option_snapshot.call_count == 1
+    assert eng._overlay_delta == pytest.approx(-0.40)
+
+
+def test_estimated_source_keeps_30s_retry():
+    eng = _engine()
+    _real_refresh(eng)
+    eng._overlay_delta, eng._overlay_delta_source = -0.66, "estimated"
+    eng._overlay_delta_at = _time_mod.monotonic()          # estimate is fresh…
+    client = MagicMock()
+    client.get_option_snapshot.return_value = {eng.contract_symbol: _Snap(None)}
+    client.get_option_chain.return_value = {}
+    eng.option_client = client
+    eng._overlay_delta_try_at = _time_mod.monotonic() - 31
+    eng._maybe_refresh_overlay_delta()                     # …but greeks retry anyway
+    _wait_inflight(eng)
+    assert client.get_option_snapshot.call_count == 1
+    # Miss does not clobber the estimate the chart is drawing from.
+    assert eng._overlay_delta == pytest.approx(-0.66)
+    assert eng._overlay_delta_source == "estimated"
