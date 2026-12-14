@@ -3,21 +3,21 @@ import { router, useLocalSearchParams } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { SegmentedPager } from '@/common/components/ui/SegmentedPager';
 import MonitorScreen from './monitor';
-import MorningBriefScreen from './brief';
+import BriefingScreen from './brief';
 import StrategyScreen from './strategy';
 import TradeLogScreen from './tradelog';
 import DailyReviewScreen from './daily_review';
 
 const ROUTES = [
   { key: 'monitor', label: 'Monitor' },
-  { key: 'brief', label: 'Brief' },
+  { key: 'brief', label: 'Your Book' },
   { key: 'strategy', label: 'Strategy' },
   { key: 'tradelog', label: 'Trade Log' },
   { key: 'daily_review', label: 'Daily Review' },
 ];
 
 /**
- * ORB tab — swipeable pager: Monitor | Brief | Strategy |
+ * ORB tab — swipeable pager: Monitor | Your Book | Strategy |
  * Trade Log | Daily Review. Each page reuses the existing standalone screen component
  * directly (monitor.tsx / strategy.tsx / tradelog.tsx /
  * daily_review.tsx are still real routes too, still reachable via
@@ -48,7 +48,7 @@ export default function ORBTabScreen() {
       renderScene={key => {
         switch (key) {
           case 'monitor': return <MonitorScreen />;
-          case 'brief': return <MorningBriefScreen embedded />;
+          case 'brief': return <BriefingScreen embedded />;
           case 'strategy': return <StrategyScreen embedded />;
           case 'tradelog': return <TradeLogScreen embedded />;
           case 'daily_review': return <DailyReviewScreen />;

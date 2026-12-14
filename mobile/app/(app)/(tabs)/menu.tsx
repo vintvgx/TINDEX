@@ -9,7 +9,7 @@ import { useThemeColors } from '@/lib/useColorScheme';
  * tab of its own). Tapping a row navigates there.
  */
 
-const SECTIONS: { title: string; items: { key: string; label: string; icon: string }[] }[] = [
+const SECTIONS: { title: string; items: { key: string; label: string; icon: string; params?: Record<string, string> }[] }[] = [
   {
     title: 'Screens',
     items: [
@@ -25,7 +25,9 @@ const SECTIONS: { title: string; items: { key: string; label: string; icon: stri
     title: 'More',
     items: [
       { key: 'orb', label: 'ORB', icon: 'pulse-outline' },
-      { key: 'brief', label: 'Brief', icon: 'newspaper-outline' },
+      // Your Book lives as the ORB pager's second page — land there, same
+      // as the home card and push notifications do.
+      { key: 'orb', label: 'Your Book', icon: 'newspaper-outline', params: { section: 'brief' } },
       { key: 'watchlists', label: 'Watchlists', icon: 'bookmark-outline' },
       { key: 'dashboard', label: 'Dashboard', icon: 'grid-outline' },
       { key: 'position', label: 'Positions', icon: 'briefcase-outline' },
@@ -69,7 +71,7 @@ export default function MenuScreen() {
             {s.items.map((item, i) => (
               <TouchableOpacity
                 key={item.key}
-                onPress={() => router.push(`/(app)/(tabs)/${item.key}` as never)}
+                onPress={() => router.push({ pathname: `/(app)/(tabs)/${item.key}` as never, params: item.params })}
                 activeOpacity={0.7}
                 style={[
                   styles.row,
