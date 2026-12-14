@@ -30,11 +30,19 @@ export interface ChartTapeInfo {
    *  Distinct from `updating`: this is about the headline number, not
    *  the candles. */
   loading: boolean;
-  /** Chart catch-up in flight (away-gap candles being fetched, or the
-   *  post-foreground hold until the first fresh tick). The tape's live
-   *  dot becomes a spinner while this is true and settles back into
-   *  the solid dot when it clears — the chart is live and accurate. */
+  /** Chart catch-up in flight (away-gap candles being fetched, the
+   *  post-foreground hold until the first fresh tick, or a stale-
+   *  recovery reload). The tape's live dot becomes a spinner while
+   *  this is true and settles back into the solid dot when it clears —
+   *  the chart is live and accurate. */
   updating?: boolean;
+  /** Bars no longer match the market (tail poll failing or source
+   *  lagging during market hours) and recovery isn't actively healing
+   *  them. The tape's live dot goes amber and pulses instead of green:
+   *  green must mean the candles on screen are the market (Dec 14,
+   *  2026: bars froze ~25 min under a green dot). Spinner (`updating`)
+   *  outranks this while a recovery reload is in flight. */
+  stale?: boolean;
   /** In the Morning Brief — the tape shows an "MB" tag by the symbol. */
   brief?: boolean;
   /** Tapping the signal pill — the Charts tab opens that ticker's contracts. */

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { RAILWAY_BASE_URL } from "@/lib/railway.config";
 import { PricePeriod, TickerHistoryData } from "@/common/types/blogPosts/ticker";
 import { DEFAULT_INTERVAL } from "@/lib/chartIntervals";
+import { isOptionsSessionOpen } from "@/lib/marketHours";
 
 /**
  * Lazy-loading chart history for the TradingView chart.
@@ -86,16 +87,17 @@ async function postHistory(ticker: string, body: object, signal?: AbortSignal): 
 
 /** postHistory with a couple of retries on timeouts / network / 5xx — the
  *  initial load is the one request the chart can't paint without (a cold
- *  Yahoo fetch can take seconds). 4xx and caller cancellation never retry. */
-async function postHistoryRetry(ticker: string, body: object, signal: AbortSignal, attempts = 3): Promise<TickerHistoryData> {
+ *  Yahoo fetch can take seconds), and the stale-recovery reload reuses it
+ *  for the same reason. 4xx and caller cancellation never retry. */
+async function postHistoryRetry(ticker: string, body: object, signal?: AbortSignal, attempts = 3): Promise<TickerHistoryData> {
   for (let i = 0; ; i++) {
     try {
       return await postHistory(ticker, body, signal);
     } catch (e) {
-      if (signal.aborted || i >= attempts - 1 || (e instanceof HistoryHttpError && e.status < 500)) throw e;
+      if (signal?.aborted || i >= attempts - 1 || (e instanceof HistoryHttpError && e.status < 500)) throw e;
       await new Promise((r) => setTimeout(r, 800 * (i + 1)));
       // postHistory can't observe an abort that fired during the wait.
-      if (signal.aborted) throw e;
+      if (signal?.aborted) throw e;
     }
   }
 }
@@ -197,6 +199,56 @@ function mergeFull(
   };
 }
 
+const INTERVAL_MS: Record<string, number> = {
+  "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
+};
+// No successful tail-poll merge for this long during market hours → the
+// bars on screen are stale. 75s ≈ 2.5 poll cycles: one failed poll heals
+// at the next tick, two-plus in a row means the candles stopped being
+// the market (Dec 14, 2026: bars froze ~25 min under a green live dot
+// because routine poll failures were swallowed with no surface).
+const STALE_POLL_MS = 75_000;
+// The newest bar may lag its own interval by this much (source publish
+// delay + poll phase) before the bars count as stale even though polls
+// are succeeding.
+const STALE_BAR_SLACK_MS = 90_000;
+// Minimum gap between stale-recovery reloads — a dead network gets one
+// retried reload per 30s, not a hammer.
+const RECOVERY_BACKOFF_MS = 30_000;
+
+/**
+ * Do the intraday bars on screen no longer match the market? Pure — the
+ * hook feeds it timestamps; `marketOpen` comes from
+ * isOptionsSessionOpen() (Mon–Fri 9:30–16:00 ET, holidays not modelled).
+ *
+ * Either signal is enough:
+ *  - the tail poll hasn't merged successfully in STALE_POLL_MS
+ *    (fetches failing), or
+ *  - the newest bar started more than interval + slack ago
+ *    (fetches succeeding but the source lagging).
+ * The bar-age signal only arms once today's bars exist: before the
+ * first bar of the session lands (pre-open carryover, market holiday)
+ * an old newest bar is expected, not stale — without that guard the
+ * dot would sit amber all day on every holiday.
+ */
+export function isChartStale(args: {
+  now: number;
+  marketOpen: boolean;
+  lastPollSuccessAt: number | null;
+  newestBarDate: string | null;
+  todayEt: string;
+  intervalMs: number;
+}): boolean {
+  const { now, marketOpen, lastPollSuccessAt, newestBarDate, todayEt, intervalMs } = args;
+  if (!marketOpen) return false;
+  if (lastPollSuccessAt != null && now - lastPollSuccessAt > STALE_POLL_MS) return true;
+  if (newestBarDate && newestBarDate.slice(0, 10) === todayEt) {
+    const start = new Date(newestBarDate).getTime();
+    if (Number.isFinite(start) && now - start > intervalMs + STALE_BAR_SLACK_MS) return true;
+  }
+  return false;
+}
+
 export interface LazyHistory {
   data: TickerHistoryData | null;
   isLoading: boolean;
@@ -210,6 +262,16 @@ export interface LazyHistory {
    *  backgrounded) is in flight — the header live dot spins while the
    *  missing candles are fetched. Routine 30s polls never set this. */
   catchingUp: boolean;
+  /** Intraday bars no longer match the market (see isChartStale) — the
+   *  header live dot goes amber instead of green. The dot now reflects
+   *  bar freshness, not just catch-up-in-flight: green must mean the
+   *  candles on screen are the market. Always false outside market
+   *  hours, on daily+ intervals, and before the first bars load. */
+  stale: boolean;
+  /** A stale-triggered retried tail reload is in flight — the header
+   *  live dot spins (same as catchingUp) while the chart heals itself.
+   *  Amber shows only while stale with no recovery actively running. */
+  recovering: boolean;
 }
 
 export function useLazyTickerHistory(opts: {
@@ -242,6 +304,11 @@ export function useLazyTickerHistory(opts: {
   // this window — the existing candles stay put, so there is no
   // skeleton, just a signal that the newest ones are being drawn.
   const [catchingUp, setCatchingUp] = useState(false);
+  // Bars no longer match the market (see isChartStale + the staleness
+  // effect below) — header dot amber. `recovering` is the self-healing
+  // retried tail reload that staleness triggers — header dot spinner.
+  const [stale, setStale] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   // Last refreshNonce the tail-poll effect saw. A bump means "the app was
   // away" — the next immediate tick is a catch-up, not a routine poll.
   const prevNonce = useRef(refreshNonce);
@@ -260,6 +327,20 @@ export function useLazyTickerHistory(opts: {
   // that tick's settle clears it, so a superseded catch-up can't clear a
   // newer catch-up's spinner.
   const catchUpSeq = useRef(0);
+  // When the tail last merged successfully (initial load counts — it
+  // just fetched the tail). The staleness clock: routine poll failures
+  // used to be swallowed silently, so this timestamp is what turns a
+  // dead poll into a visible amber dot + recovery instead of frozen
+  // bars under a green one. Null until the first bars land.
+  const lastPollSuccessAt = useRef<number | null>(null);
+  // Recovery single-flight + backoff gate. recoveringRef also pauses
+  // routine ticks while a recovery runs: the retried reload is the
+  // stronger fetch of the same tail window, and a routine tick starting
+  // mid-recovery would bump tickSeq and get the recovery's merge
+  // dropped as superseded exactly when the network is slow.
+  const recoveringRef = useRef(false);
+  const recoverySeq = useRef(0);
+  const nextRecoveryAt = useRef(0);
   // ticker|period|interval|extendedHours of the last successful initial
   // load. Re-enabling (tab refocus after the 30s blur pause) with the same
   // key keeps the bars and lets the tail poll catch up, instead of
@@ -282,6 +363,11 @@ export function useLazyTickerHistory(opts: {
     // Bump the generation: any in-flight backfill or tail poll captured the
     // previous value and will discard its result below.
     gen.current += 1;
+    // Fresh load: the previous ticker's staleness clock must not carry
+    // over — no amber flash on the new ticker while its bars load.
+    lastPollSuccessAt.current = null;
+    nextRecoveryAt.current = 0;
+    setStale(false);
     // Any key change starts from a clean slate. Keeping the old bars on a
     // period/interval switch let stage 2 merge the new interval's bars into
     // the previous interval's series when stage 1 came back empty.
@@ -320,6 +406,9 @@ export function useLazyTickerHistory(opts: {
             setBars(quick);
             setIsLoading(false);
             loadedKey.current = key;
+            // The initial load just fetched the tail — start the
+            // staleness clock here so it can't false-trigger.
+            lastPollSuccessAt.current = Date.now();
           }
           if (fullDays > quickDays) {
             // Let the WebView finish painting stage 1 before handing it
@@ -340,6 +429,7 @@ export function useLazyTickerHistory(opts: {
           if (!quickHasBars && fullDays <= quickDays) setBars(quick);
           setIsLoading(false);
           loadedKey.current = key;
+          lastPollSuccessAt.current = Date.now();
         } else {
           // Daily+ bars: a windowed fetch one range tier up (see
           // DAILY_INITIAL_DAYS), which loadMore() then extends to the left.
@@ -414,7 +504,10 @@ export function useLazyTickerHistory(opts: {
     if (!enabled || !pollMs || !intraday) return;
     const tick = async (catchUp = false) => {
       const s = live.current;
-      if (!s.bars?.dates?.length || s.loadingMore) return;
+      // A stale-recovery reload owns the tail while it runs (see
+      // recoveringRef) — even a catch-up tick skips: recovery is already
+      // fetching the same window with retries, spinner already showing.
+      if (!s.bars?.dates?.length || s.loadingMore || recoveringRef.current) return;
       const myGen = gen.current;
       const mySeq = ++tickSeq.current;
       if (catchUp) {
@@ -436,8 +529,11 @@ export function useLazyTickerHistory(opts: {
         // overlap.
         if (mySeq !== tickSeq.current) return;
         setBars((prev) => (prev ? mergeHistory(prev, data, true) : data));
+        lastPollSuccessAt.current = Date.now();
       } catch {
-        /* next poll retries */
+        // No toast, no retry loop here: if failures persist, the
+        // staleness clock (lastPollSuccessAt) trips stale → amber dot +
+        // retried recovery reload. One failure heals at the next poll.
       } finally {
         if (catchUp && catchUpSeq.current === mySeq) setCatchingUp(false);
       }
@@ -453,6 +549,101 @@ export function useLazyTickerHistory(opts: {
     const id = setInterval(tick, pollMs);
     return () => clearInterval(id);
   }, [enabled, pollMs, ticker, interval, intraday, extendedHours, refreshNonce]);
+
+  // ── Staleness detection + self-healing ──────────────────────────────
+  // Dec 14, 2026: the 5m bars froze for ~25 min while the websocket
+  // price line stayed current and the header dot stayed green — routine
+  // poll failures were swallowed and the dot only reflected catch-up in
+  // flight, never bar freshness. Now: a 5s check evaluates isChartStale;
+  // stale flips the dot amber AND triggers a retried tail reload (the
+  // same postHistoryRetry strength a ticker switch gets — switching
+  // away and back was the manual workaround). While recovery runs the
+  // dot spins; amber shows only between failed attempts, with a 30s
+  // backoff so a dead network isn't hammered. Stale-triggered only —
+  // never a full reload on foreground or load.
+  useEffect(() => {
+    if (!enabled || !intraday) return;
+    const evaluate = (newestBarDate: string | null): boolean =>
+      isChartStale({
+        now: Date.now(),
+        marketOpen: isOptionsSessionOpen(),
+        lastPollSuccessAt: lastPollSuccessAt.current,
+        newestBarDate,
+        todayEt: etToday(),
+        intervalMs: INTERVAL_MS[interval!] ?? 300_000,
+      });
+
+    const runRecovery = async () => {
+      const s = live.current;
+      if (!s.bars?.dates?.length) return;
+      recoveringRef.current = true;
+      setRecovering(true);
+      const myRecovery = ++recoverySeq.current;
+      const myGen = gen.current;
+      // Claim the tail sequence like any tick, so merge ordering vs an
+      // already-in-flight routine poll still resolves newest-wins.
+      const mySeq = ++tickSeq.current;
+      try {
+        const end = addDays(etToday(), 1);
+        const start = s.bars.dates[s.bars.dates.length - 1].slice(0, 10);
+        const data = await postHistoryRetry(ticker, { interval, start: start < end ? start : addDays(end, -1), end,
+          ...(extendedHours ? { extended_hours: true } : {}) });
+        // Ticker/period/interval moved on, or a newer tail fetch started:
+        // this window no longer belongs on screen.
+        if (myGen !== gen.current || mySeq !== tickSeq.current) return;
+        setBars((prev) => (prev ? mergeHistory(prev, data, true) : data));
+        lastPollSuccessAt.current = Date.now();
+        // Re-evaluate now rather than at the next 5s check, so a healed
+        // chart goes straight spinner → green with no amber flash. The
+        // tail window starts at the newest loaded bar's day, so the
+        // incoming newest bar is the merged newest (empty = unchanged).
+        const newest = data.dates?.length
+          ? data.dates[data.dates.length - 1]
+          : s.bars.dates[s.bars.dates.length - 1];
+        setStale(evaluate(newest));
+      } catch {
+        // Retries exhausted — still stale. Amber shows; the backoff
+        // below schedules the next attempt. No toast spam: the dot is
+        // the surface.
+      } finally {
+        if (myRecovery === recoverySeq.current) {
+          recoveringRef.current = false;
+          setRecovering(false);
+        }
+        // Backoff gates the next attempt for THIS ticker — a recovery
+        // superseded by a switch must not delay the new ticker's first.
+        if (myGen === gen.current) {
+          nextRecoveryAt.current = Date.now() + RECOVERY_BACKOFF_MS;
+        }
+      }
+    };
+
+    const check = () => {
+      const s = live.current;
+      // Bars from the previous key (switch in flight) must not evaluate
+      // or recover against the new ticker.
+      if (barsKey !== currentKey || !s.bars?.dates?.length) {
+        setStale((prev) => (prev ? false : prev));
+        return;
+      }
+      const isStale = evaluate(s.bars.dates[s.bars.dates.length - 1]);
+      setStale((prev) => (prev === isStale ? prev : isStale));
+      if (!isStale) {
+        // Healed (recovery or a routine poll): the next stale episode
+        // recovers immediately, no leftover backoff.
+        nextRecoveryAt.current = 0;
+        return;
+      }
+      if (recoveringRef.current || s.loadingMore || Date.now() < nextRecoveryAt.current) return;
+      void runRecovery();
+    };
+
+    // Immediate check on enable/refocus — kept bars may already be
+    // stale; don't leave them a full check interval under a green dot.
+    check();
+    const id = setInterval(check, 5_000);
+    return () => clearInterval(id);
+  }, [enabled, intraday, ticker, interval, extendedHours, barsKey, currentKey]);
 
   // ── Daily+ refresh on return ────────────────────────────────────────
   // The tail poll above only runs for intraday intervals, so a daily /
@@ -497,5 +688,9 @@ export function useLazyTickerHistory(opts: {
     loadingMore,
     exhausted,
     catchingUp,
+    // Gated here as well as in the check: a blurred tab or a key switch
+    // must never publish the previous state as this chart's staleness.
+    stale: enabled && intraday && fresh ? stale : false,
+    recovering,
   };
 }
