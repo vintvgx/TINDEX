@@ -263,6 +263,32 @@ def test_push_failure_holds_item(env):
     assert row["in_daily"] is True
 
 
+def test_ingest_price_move_kind_and_validation(env):
+    client, store = env
+    with patch.object(briefing_routes, "_dispatch_push"):
+        resp = _ingest(client, kind="price_move", score=7,
+                       headline="IREN -8.2% intraday, no catalyst found")
+    assert resp.status_code == 201
+    assert resp.get_json()["data"]["item"]["kind"] == "price_move"
+    feed = client.get("/briefing/news").get_json()["data"]
+    assert feed[0]["kind"] == "price_move"
+    # Default kind is news; bogus kinds are rejected.
+    resp = _ingest(client, score=5, headline="Analyst tweaks target")
+    assert resp.get_json()["data"]["item"]["kind"] == "news"
+    assert _ingest(client, kind="rumor").status_code == 400
+    assert _ingest(client, kind=7).status_code == 400
+    assert len(store["briefing_news_items"]) == 2
+
+
+def test_seed_fallback_carries_scoreboard_start_prices():
+    seed = {(r["ticker"], r["kind"]): r
+            for r in briefing_routes._SEED_TRACKED}
+    assert seed[("OCGN", "holding")]["start_price"] == 0.8088
+    assert seed[("SLS", "swap_candidate")]["start_price"] == 14.105
+    assert seed[("MU", "swap_candidate")]["start_date"] == "2026-12-14"
+    assert seed[("NBIS", "holding")]["start_price"] is None
+
+
 def test_settings_round_trip_and_validation(env):
     client, _ = env
     got = client.get("/briefing/settings").get_json()["data"]
@@ -290,13 +316,35 @@ def test_tracked_names_crud(env):
     assert client.get("/briefing/tracked-names").get_json()["data"] == []
     assert client.post("/briefing/tracked-names",
                        json={"ticker": "SLS", "kind": "bogus"}).status_code == 400
+    resp = client.post("/briefing/tracked-names", json={
+        "ticker": "SLS", "kind": "swap_candidate",
+        "replaces_ticker": "OCGN", "start_price": 14.105,
+        "start_date": "2026-12-14"})
+    assert resp.get_json()["data"]["start_price"] == 14.105
+    assert client.post("/briefing/tracked-names", json={
+        "ticker": "SLS", "kind": "swap_candidate",
+        "start_price": -1}).status_code == 400
+    assert client.post("/briefing/tracked-names", json={
+        "ticker": "SLS", "kind": "swap_candidate",
+        "start_date": "12/14/2026"}).status_code == 400
 
 
 def test_daily_publish_and_latest(env):
     client, _ = env
     assert client.get("/briefing/daily").get_json()["data"] is None
-    payload = {"portfolio": {"value": 61208}, "holdings": [{"ticker": "IREN"}],
-               "swap_watch": [], "attention": [], "upcoming": [], "notes": []}
+    payload = {"portfolio": {"value": 61208, "pacing": {
+                   "needed_per_month": 2900,
+                   "contributions_per_month": 860, "market_owes": 2040}},
+               "holdings": [{"ticker": "IREN"}],
+               "swap_watch": [{"holding_ticker": "OCGN",
+                               "candidate_ticker": "SLS",
+                               "holding_since_start_pct": -2.0,
+                               "candidate_since_start_pct": 5.0}],
+               "attention": [], "upcoming": [], "notes": [],
+               "checkpoints": [{"ticker": "IREN", "label": "$4B ARR",
+                                "due": "2027-01-31", "status": "pending"}],
+               "payday": {"is_payday": True,
+                          "buys": [{"ticker": "VOO", "amount": 50}]}}
     resp = client.post("/briefing/daily",
                        json={"date": "2026-12-15", "payload": payload,
                              "silent": True},
@@ -306,6 +354,15 @@ def test_daily_publish_and_latest(env):
     assert latest["date"] == "2026-12-15"
     assert latest["payload"]["portfolio"]["value"] == 61208
     assert latest["payload"]["version"] == "briefing-v2"
+    assert latest["payload"]["checkpoints"][0]["status"] == "pending"
+    assert latest["payload"]["payday"]["buys"][0]["ticker"] == "VOO"
+    assert latest["payload"]["portfolio"]["pacing"]["market_owes"] == 2040
+    assert client.post("/briefing/daily",
+                       json={"payload": {"checkpoints": {}}},
+                       headers=HEADERS).status_code == 400
+    assert client.post("/briefing/daily",
+                       json={"payload": {"payday": {"buys": {}}}},
+                       headers=HEADERS).status_code == 400
     # Bad payload shape is rejected, and publish needs the key.
     assert client.post("/briefing/daily",
                        json={"payload": {"holdings": {}}},

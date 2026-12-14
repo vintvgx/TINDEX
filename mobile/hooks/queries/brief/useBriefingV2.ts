@@ -81,6 +81,8 @@ export function useAddTrackedName() {
       kind: TrackedNameKind;
       replaces_ticker?: string;
       reasoning?: string;
+      start_price?: number;
+      start_date?: string;
     }) =>
       request<TrackedName>('/briefing/tracked-names', {
         method: 'POST',

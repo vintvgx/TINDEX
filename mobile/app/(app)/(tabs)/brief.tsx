@@ -11,7 +11,8 @@ import {
   useRemoveTrackedName, useTrackedNames, useUpdateBriefingSettings,
 } from '@/hooks/queries/brief/useBriefingV2';
 import type {
-  BriefingDailyItem, BriefingNewsItem, BriefingSwapWatch, TrackedNameKind,
+  BriefingCheckpoint, BriefingDailyItem, BriefingNewsItem,
+  BriefingSwapWatch, TrackedNameKind,
 } from '@/common/types/briefing';
 
 interface Props {
@@ -111,16 +112,26 @@ export default function BriefingScreen({ embedded = false }: Props) {
 
 function DailyView({ colors, daily, tracked }: any) {
   const payload = daily.data?.payload;
-  const swapFromTracked: BriefingSwapWatch[] = useMemo(
-    () => (tracked.data ?? [])
+  const swapFromTracked: BriefingSwapWatch[] = useMemo(() => {
+    const rows = tracked.data ?? [];
+    const holdingByTicker = new Map<string, any>(
+      rows.filter((t: any) => t.kind === 'holding')
+        .map((t: any) => [t.ticker, t]),
+    );
+    return rows
       .filter((t: any) => t.kind === 'swap_candidate')
-      .map((t: any) => ({
-        holding_ticker: t.replaces_ticker ?? '—',
-        candidate_ticker: t.ticker,
-        reasoning: t.reasoning ?? undefined,
-      })),
-    [tracked.data],
-  );
+      .map((t: any) => {
+        const holding = holdingByTicker.get(t.replaces_ticker);
+        return {
+          holding_ticker: t.replaces_ticker ?? '—',
+          candidate_ticker: t.ticker,
+          reasoning: t.reasoning ?? undefined,
+          start_date: t.start_date ?? holding?.start_date ?? undefined,
+          holding_start_price: holding?.start_price ?? undefined,
+          candidate_start_price: t.start_price ?? undefined,
+        };
+      });
+  }, [tracked.data]);
   const swapWatch: BriefingSwapWatch[] =
     payload?.swap_watch?.length ? payload.swap_watch : swapFromTracked;
 
@@ -173,10 +184,36 @@ function DailyView({ colors, daily, tracked }: any) {
                 </Text>
               </>
             )}
+            {portfolio.pacing && (
+              <Text style={[styles.small, { color: colors.textSecondary }]}>
+                {[
+                  portfolio.pacing.needed_per_month != null
+                    ? `Need ${fmtMoney(portfolio.pacing.needed_per_month)}/mo from here` : null,
+                  portfolio.pacing.contributions_per_month != null
+                    ? `contributions cover ${fmtMoney(portfolio.pacing.contributions_per_month)}` : null,
+                  portfolio.pacing.market_owes != null
+                    ? `the market owes ${fmtMoney(portfolio.pacing.market_owes)}/mo` : null,
+                ].filter(Boolean).join(' · ')}
+              </Text>
+            )}
             {payload.macro ? (
               <Text style={[styles.small, { color: colors.textSecondary }]}>{payload.macro}</Text>
             ) : null}
           </View>
+
+          {payload.payday?.is_payday && (
+            <Section colors={colors} title="Payday">
+              <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <Text style={[styles.small, { color: colors.text }]}>
+                  {(payload.payday.buys ?? []).length > 0
+                    ? `DCA buys today: ${payload.payday.buys!
+                        .map((b: any) => `${b.ticker} ${fmtMoney(b.amount)}`)
+                        .join(' · ')}`
+                    : 'Payday — no DCA buys listed.'}
+                </Text>
+              </View>
+            </Section>
+          )}
 
           {payload.attention.length > 0 && (
             <Section colors={colors} title="Needs your attention">
@@ -223,6 +260,26 @@ function DailyView({ colors, daily, tracked }: any) {
         </>
       )}
 
+      {payload?.checkpoints && payload.checkpoints.length > 0 && (
+        <Section colors={colors} title="Thesis checkpoints">
+          {payload.checkpoints.map((c: BriefingCheckpoint, i: number) => (
+            <View key={i} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.ticker, { color: colors.text }]}>{c.ticker}</Text>
+                <CheckpointChip colors={colors} status={c.status} />
+              </View>
+              <Text style={[styles.headline, { color: colors.text }]}>{c.label}</Text>
+              <Text style={[styles.small, { color: colors.textTertiary }]}>
+                Due {formatDate(c.due)}
+              </Text>
+              {c.note ? (
+                <Text style={[styles.small, { color: colors.textSecondary }]}>{c.note}</Text>
+              ) : null}
+            </View>
+          ))}
+        </Section>
+      )}
+
       {swapWatch.length > 0 && (
         <Section colors={colors} title="Swap Watch">
           <Text style={[styles.small, { color: colors.textTertiary }]}>
@@ -250,6 +307,10 @@ function DailyView({ colors, daily, tracked }: any) {
                   </Text>
                 )}
               </View>
+              {(s.holding_since_start_pct != null
+                || s.candidate_since_start_pct != null) && (
+                <SinceStartRow colors={colors} swap={s} />
+              )}
               {s.reasoning ? (
                 <Text style={[styles.small, { color: colors.textSecondary }]}>{s.reasoning}</Text>
               ) : null}
@@ -295,7 +356,10 @@ function DailyItemRow({ colors, item }: { colors: any; item: BriefingDailyItem }
       style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
     >
       <View style={styles.rowBetween}>
-        <Text style={[styles.ticker, { color: colors.text }]}>{item.ticker}</Text>
+        <View style={styles.tickerRow}>
+          <Text style={[styles.ticker, { color: colors.text }]}>{item.ticker}</Text>
+          {item.kind === 'price_move' && <PriceMoveChip colors={colors} />}
+        </View>
         {item.score != null && <ScoreBadge colors={colors} score={item.score} />}
       </View>
       <Text style={[styles.headline, { color: colors.text }]}>{item.headline}</Text>
@@ -329,6 +393,7 @@ function NewsView({ colors, news }: any) {
           <Text style={{ color: colors.warning, fontWeight: '700' }}>7–8</Text> pushes (held overnight) ·{' '}
           <Text style={{ color: colors.accent, fontWeight: '700' }}>4–6</Text> Daily notes ·{' '}
           <Text style={{ color: colors.textTertiary, fontWeight: '700' }}>1–3</Text> noise
+          {'\n'}Price-move items are ±7% intraday moves scored even with no headline.
         </Text>
       </View>
       {items.length === 0 ? (
@@ -342,7 +407,10 @@ function NewsView({ colors, news }: any) {
           style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
         >
           <View style={styles.rowBetween}>
-            <Text style={[styles.ticker, { color: colors.text }]}>{item.ticker}</Text>
+            <View style={styles.tickerRow}>
+              <Text style={[styles.ticker, { color: colors.text }]}>{item.ticker}</Text>
+              {item.kind === 'price_move' && <PriceMoveChip colors={colors} />}
+            </View>
             <ScoreBadge colors={colors} score={item.score} />
           </View>
           <Text style={[styles.headline, { color: colors.text }]}>{item.headline}</Text>
@@ -542,6 +610,12 @@ function TrackedRow({ colors, name, onRemove }: any) {
           <Ionicons name="trash-outline" size={17} color={colors.textTertiary} />
         </TouchableOpacity>
       </View>
+      {name.start_price != null && (
+        <Text style={[styles.small, { color: colors.textTertiary }]}>
+          Scoreboard start ${name.start_price}
+          {name.start_date ? ` · ${formatDate(name.start_date)}` : ''}
+        </Text>
+      )}
       {name.reasoning ? (
         <Text style={[styles.small, { color: colors.textSecondary }]}>{name.reasoning}</Text>
       ) : null}
@@ -607,6 +681,54 @@ function ScoreBadge({ colors, score }: { colors: any; score: number }) {
   );
 }
 
+function SinceStartRow({ colors, swap }: { colors: any; swap: BriefingSwapWatch }) {
+  const h = swap.holding_since_start_pct;
+  const c = swap.candidate_since_start_pct;
+  const winner = h != null && c != null && h !== c
+    ? (c > h ? 'candidate' : 'holding') : null;
+  const side = (label: string, pct?: number, isWinner?: boolean) => (
+    pct == null ? null : (
+      <Text style={{
+        color: isWinner ? colors.success : colors.textSecondary,
+        fontWeight: isWinner ? '800' : '600',
+        textDecorationLine: isWinner ? 'underline' : 'none',
+      }}>
+        {label} {fmtPct(pct)}{isWinner ? ' ▲' : ''}
+      </Text>
+    )
+  );
+  return (
+    <Text style={[styles.small, { color: colors.textTertiary }]}>
+      Since {swap.start_date ? formatDate(swap.start_date) : 'start'}:{' '}
+      {side(swap.holding_ticker, h, winner === 'holding')}
+      {h != null && c != null ? ' vs ' : ''}
+      {side(swap.candidate_ticker, c, winner === 'candidate')}
+    </Text>
+  );
+}
+
+function CheckpointChip({ colors, status }: { colors: any; status: string }) {
+  const color = status === 'pass' ? colors.success
+    : status === 'fail' ? colors.error : colors.accent;
+  const label = status === 'pass' ? 'Pass' : status === 'fail' ? 'Fail' : 'Pending';
+  return (
+    <View style={[styles.thesisChip, { borderColor: color }]}>
+      <Text style={{ color, fontSize: 11, fontWeight: '700' }}>{label}</Text>
+    </View>
+  );
+}
+
+function PriceMoveChip({ colors }: { colors: any }) {
+  return (
+    <View style={[styles.priceMoveChip, { borderColor: colors.warning }]}>
+      <Ionicons name="pulse-outline" size={12} color={colors.warning} />
+      <Text style={{ color: colors.warning, fontSize: 11, fontWeight: '700' }}>
+        Price move
+      </Text>
+    </View>
+  );
+}
+
 function ThesisChip({ colors, status }: { colors: any; status: string }) {
   const lower = status.toLowerCase();
   const color = lower.includes('broken') || lower.includes('watch')
@@ -648,6 +770,10 @@ function scoreColor(score: number, colors: any): string {
 
 function pctColor(pct: number, colors: any): string {
   return pct >= 0 ? colors.success : colors.error;
+}
+
+function fmtMoney(n: number): string {
+  return `$${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
 }
 
 function fmtPct(pct: number): string {
@@ -698,6 +824,8 @@ const styles = StyleSheet.create({
   scoreBadge: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   scoreBadgeText: { color: '#fff', fontSize: 11, fontWeight: '800' },
   thesisChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  tickerRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  priceMoveChip: { flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   upcomingRow: { flexDirection: 'row', gap: 12, alignItems: 'baseline', paddingVertical: 2 },
   upcomingDate: { fontSize: 12, fontWeight: '700', width: 92 },
   stateLabel: { fontSize: 11, fontWeight: '700' },

@@ -24,8 +24,13 @@ export interface TrackedName {
   /** Swap Watch only: the holding this candidate would replace. */
   replaces_ticker?: string | null;
   reasoning?: string | null;
+  /** Swap scoreboard baseline; seeded Dec 14, 2026 for the five pairs. */
+  start_price?: number | null;
+  start_date?: string | null;
   active: boolean;
 }
+
+export type BriefingNewsKind = 'news' | 'price_move';
 
 export interface BriefingNewsItem {
   id: string;
@@ -35,6 +40,8 @@ export interface BriefingNewsItem {
   url?: string | null;
   /** Pertinence 1-10, judged against position + thesis. */
   score: number;
+  /** price_move = ±7% intraday move item, headline or not. */
+  kind?: BriefingNewsKind;
   rationale?: string | null;
   notified: boolean;
   /** >= threshold but quiet-hours held for the morning Daily. */
@@ -52,6 +59,11 @@ export interface BriefingPortfolio {
   /** $100K-by-end-of-2027 progress. */
   goal_target?: number;
   goal_progress_pct?: number;
+  pacing?: {
+    needed_per_month?: number;
+    contributions_per_month?: number;
+    market_owes?: number;
+  };
 }
 
 export interface BriefingHolding {
@@ -72,6 +84,26 @@ export interface BriefingSwapWatch {
   caveat?: string;
   holding_day_change_pct?: number;
   candidate_day_change_pct?: number;
+  /** Scoreboard: generator computes since-start % from start prices. */
+  start_date?: string;
+  holding_start_price?: number;
+  candidate_start_price?: number;
+  holding_since_start_pct?: number;
+  candidate_since_start_pct?: number;
+}
+
+export interface BriefingCheckpoint {
+  ticker: string;
+  label: string;
+  /** ET date "YYYY-MM-DD". */
+  due: string;
+  status: 'pass' | 'fail' | 'pending';
+  note?: string;
+}
+
+export interface BriefingPayday {
+  is_payday: boolean;
+  buys?: { ticker: string; amount: number }[];
 }
 
 export interface BriefingUpcoming {
@@ -85,6 +117,7 @@ export interface BriefingDailyItem {
   ticker: string;
   headline: string;
   score?: number;
+  kind?: BriefingNewsKind;
   source?: string;
   url?: string;
   rationale?: string;
@@ -98,6 +131,8 @@ export interface BriefingDailyPayload {
   swap_watch: BriefingSwapWatch[];
   upcoming: BriefingUpcoming[];
   notes: BriefingDailyItem[];
+  checkpoints?: BriefingCheckpoint[];
+  payday?: BriefingPayday;
   macro?: string;
 }
 

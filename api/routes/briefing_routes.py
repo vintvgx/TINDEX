@@ -43,6 +43,7 @@ bp = Blueprint("briefing", __name__, url_prefix="/briefing")
 ET = pytz.timezone("America/New_York")
 _TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,10}$")
 _KINDS = ("holding", "swap_candidate")
+_NEWS_KINDS = ("news", "price_move")
 
 _DEFAULT_SETTINGS = {
     "pertinence_threshold": DEFAULT_THRESHOLD,
@@ -54,27 +55,42 @@ _DEFAULT_SETTINGS = {
 # Read fallback before the 20261214 migration is applied, so the Brief
 # tab shows the seeded book instead of an error. Writes still fail
 # loudly until the tables exist. Mirrors the migration seed.
+# Swap scoreboard baselines, Dec 14, 2026 (ALETHIA ~15:34 ET).
+_START_PRICES = {
+    "OCGN": 0.8088, "SLS": 14.105, "NVDA": 125.19, "AAPL": 331.47,
+    "ONDS": 3.7345, "AVAV": 132.31, "IREN": 11.62, "VST": 129.09,
+    "DRAM": 40.215, "MU": 769.00,
+}
+_START_DATE = "2026-12-14"
+
 _SEED_TRACKED = [
     {"ticker": t, "kind": "holding", "replaces_ticker": None,
-     "reasoning": None, "active": True}
+     "reasoning": None, "active": True,
+     "start_price": _START_PRICES.get(t),
+     "start_date": _START_DATE if t in _START_PRICES else None}
     for t in ("IREN", "NBIS", "ONDS", "OCGN", "DRAM", "NCLD", "JEPQ",
               "VOO", "NVDA", "SPCX", "JNJ")
 ] + [
     {"ticker": "SLS", "kind": "swap_candidate", "replaces_ticker": "OCGN",
      "reasoning": "SLS already won its binary (REGAL Phase 3); OCGN still fights the Nasdaq cure clock. Caveat: +770% in 12 months — not cheap.",
-     "active": True},
+     "active": True,
+     "start_price": _START_PRICES["SLS"], "start_date": _START_DATE},
     {"ticker": "AAPL", "kind": "swap_candidate", "replaces_ticker": "NVDA",
      "reasoning": "Conviction was Jensen; Jensen became the risk. AAPL is the boring house (Services, FCF, buybacks). Caveat: ~38x earnings.",
-     "active": True},
+     "active": True,
+     "start_price": _START_PRICES["AAPL"], "start_date": _START_DATE},
     {"ticker": "AVAV", "kind": "swap_candidate", "replaces_ticker": "ONDS",
      "reasoning": "Record quarter, $2.0B funded backlog, profitable vs ONDS' unproven margins. Caveat: +34% in a week, FCF negative.",
-     "active": True},
+     "active": True,
+     "start_price": _START_PRICES["AVAV"], "start_date": _START_DATE},
     {"ticker": "VST", "kind": "swap_candidate", "replaces_ticker": "IREN",
      "reasoning": "Own the power, not the promise: operating generation into AI demand, ~15x earnings. Caveat: −20% YTD, cyclical.",
-     "active": True},
+     "active": True,
+     "start_price": _START_PRICES["VST"], "start_date": _START_DATE},
     {"ticker": "MU", "kind": "swap_candidate", "replaces_ticker": "DRAM",
      "reasoning": "DRAM is a 0.65%/yr wrapper ~74% three stocks; MU direct at ~11x, HBM leader. Caveat: +170% YTD, memory cycle.",
-     "active": True},
+     "active": True,
+     "start_price": _START_PRICES["MU"], "start_date": _START_DATE},
 ]
 
 
@@ -194,6 +210,20 @@ def upsert_tracked_name():
         "active": bool(body.get("active", True)),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if "start_price" in body:
+        v = body["start_price"]
+        if v is not None and (isinstance(v, bool)
+                              or not isinstance(v, (int, float)) or v <= 0):
+            return _err("start_price must be a positive number")
+        row["start_price"] = v
+    if "start_date" in body:
+        v = body["start_date"]
+        if v is not None:
+            try:
+                v = str(date.fromisoformat(str(v)))
+            except ValueError:
+                return _err("start_date must be YYYY-MM-DD")
+        row["start_date"] = v
     try:
         saved = (_sb().table("briefing_tracked_names")
                  .upsert(row, on_conflict="ticker,kind").execute().data or [])
@@ -278,6 +308,10 @@ def ingest_news():
         return _err("headline is required")
     if isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 10:
         return _err("score must be an integer 1-10")
+    kind = (body.get("kind") or "news")
+    kind = kind.strip().lower() if isinstance(kind, str) else ""
+    if kind not in _NEWS_KINDS:
+        return _err(f"kind must be one of {_NEWS_KINDS}")
 
     settings = _settings_row()
     decision = route_news(
@@ -293,6 +327,7 @@ def ingest_news():
         "source": (body.get("source") or "").strip() or None,
         "url": (body.get("url") or "").strip() or None,
         "score": score,
+        "kind": kind,
         "rationale": (body.get("rationale") or "").strip() or None,
         "notified": decision.notified,
         "held": decision.held,
@@ -360,7 +395,8 @@ def list_news():
 
 # ── Daily ───────────────────────────────────────────────────────────────────
 
-_DAILY_LIST_KEYS = ("attention", "holdings", "swap_watch", "upcoming", "notes")
+_DAILY_LIST_KEYS = ("attention", "holdings", "swap_watch", "upcoming",
+                    "notes", "checkpoints")
 
 
 @bp.route("/daily", methods=["POST"])
@@ -374,6 +410,15 @@ def publish_daily():
         return _err("payload must be a JSON object")
     if "portfolio" in payload and not isinstance(payload["portfolio"], dict):
         return _err("payload.portfolio must be an object")
+    pacing = (payload.get("portfolio") or {}).get("pacing")
+    if pacing is not None and not isinstance(pacing, dict):
+        return _err("payload.portfolio.pacing must be an object")
+    payday = payload.get("payday")
+    if payday is not None:
+        if not isinstance(payday, dict):
+            return _err("payload.payday must be an object")
+        if "buys" in payday and not isinstance(payday["buys"], list):
+            return _err("payload.payday.buys must be an array")
     for key in _DAILY_LIST_KEYS:
         if key in payload and not isinstance(payload[key], list):
             return _err(f"payload.{key} must be an array")
@@ -382,6 +427,7 @@ def publish_daily():
         "portfolio": payload.get("portfolio") or {},
         **{key: payload.get(key) or [] for key in _DAILY_LIST_KEYS},
         **({"macro": payload["macro"]} if payload.get("macro") else {}),
+        **({"payday": payday} if payday is not None else {}),
     }
     raw_date = body.get("date")
     try:
