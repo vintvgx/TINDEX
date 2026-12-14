@@ -3,7 +3,9 @@
 // The stock price is the input language; the PREMIUM is what executes. Delta
 // is the open contract's snapshot delta, signed by direction (CALL +, PUT −),
 // and the same delta is used both ways so price ↔ % always agree. A missing,
-// zero or stale delta disables conversion — never a silent fallback.
+// zero or stale delta disables conversion. When greeks are absent the engine
+// supplies an estimated delta (source "estimated", 2026-12-14) — usable, but
+// always labelled as estimated wherever it is shown, never silent.
 
 export interface DeltaInfo {
   delta: number | null | undefined;
@@ -31,7 +33,9 @@ export function usableDelta(d: DeltaInfo): { delta: number; reason: null } | { d
 /** "Δ 0.42 · contract snapshot · fresh" */
 export function deltaLabel(d: DeltaInfo): string {
   if (!isNum(d.delta) || d.delta === 0) return 'Δ — · delta unavailable';
-  const src = d.source === 'snapshot' ? 'contract snapshot' : d.source || 'unknown source';
+  const src = d.source === 'snapshot' ? 'contract snapshot'
+    : d.source === 'estimated' ? 'estimated (no greeks)'
+    : d.source || 'unknown source';
   const age = !isNum(d.ageS) ? 'age unknown'
     : d.ageS > DELTA_STALE_S ? `stale ${Math.round(d.ageS / 60)}m`
     : d.ageS < 60 ? 'fresh' : `${Math.round(d.ageS / 60)}m old`;

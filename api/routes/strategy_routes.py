@@ -1122,10 +1122,18 @@ def update_strategy_exits(strategy_id: str):
     # would be affected, so this logs rather than fails the request.
     # Queued (B1): the response no longer waits on Supabase — everything the
     # write needs is captured now, at request time.
-    _delta_info = {
-        "delta": getattr(engine, "_overlay_delta", None),
-        "delta_source": getattr(engine, "_overlay_delta_source", None),
-    }
+    # Effective display delta (fresh real greeks, else the labelled
+    # estimate) so rung-event provenance records what actually placed
+    # the lines — "estimated" never reads as VERIFIED below.
+    _eff_delta = getattr(engine, "_overlay_delta_for_display", None)
+    if callable(_eff_delta):
+        _d, _ds, _da = _eff_delta(getattr(engine, "_current_option_price", None))
+        _delta_info = {"delta": _d, "delta_source": _ds}
+    else:
+        _delta_info = {
+            "delta": getattr(engine, "_overlay_delta", None),
+            "delta_source": getattr(engine, "_overlay_delta_source", None),
+        }
     if engine.active_trade_id:
         trade_id = engine.active_trade_id
         persist_kwargs = dict(
@@ -1198,12 +1206,20 @@ def update_strategy_exits(strategy_id: str):
     # The ladder with live stock prices + the delta behind them, so the app
     # can redraw from this response without waiting for the next tick.
     try:
+        # Same effective delta the WS push carries (estimate included,
+        # labelled) so the redraw from this response matches the chart.
+        _eff = getattr(engine, "_overlay_delta_for_display", None)
+        if callable(_eff):
+            _d, _ds, _da = _eff(engine._current_option_price)
+            exit_state["delta"], exit_state["delta_source"] = _d, _ds
+            exit_state["delta_age_s"] = _da
+        else:
+            exit_state["delta"] = getattr(engine, "_overlay_delta", None)
+            exit_state["delta_source"] = getattr(engine, "_overlay_delta_source", None)
+            _at = getattr(engine, "_overlay_delta_at", 0.0)
+            exit_state["delta_age_s"] = (round(time.monotonic() - _at, 1)
+                                         if exit_state["delta"] is not None and _at else None)
         exit_state["tp_ladder"] = engine._ladder_with_stock(em, engine._current_option_price)
-        exit_state["delta"] = getattr(engine, "_overlay_delta", None)
-        exit_state["delta_source"] = getattr(engine, "_overlay_delta_source", None)
-        _at = getattr(engine, "_overlay_delta_at", 0.0)
-        exit_state["delta_age_s"] = (round(time.monotonic() - _at, 1)
-                                     if exit_state["delta"] is not None and _at else None)
     except Exception:
         pass
     return jsonify({
