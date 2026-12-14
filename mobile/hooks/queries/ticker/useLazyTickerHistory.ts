@@ -207,9 +207,8 @@ export interface LazyHistory {
   loadingMore: boolean;
   exhausted: boolean;
   /** A refreshNonce-triggered tail catch-up (e.g. after the app was
-   *  backgrounded) is in flight — the chart can show an "Updating…"
-   *  indicator while the missing candles are fetched. Routine 30s
-   *  polls never set this. */
+   *  backgrounded) is in flight — the header live dot spins while the
+   *  missing candles are fetched. Routine 30s polls never set this. */
   catchingUp: boolean;
 }
 
@@ -239,8 +238,8 @@ export function useLazyTickerHistory(opts: {
   const [loadingMore, setLoadingMore] = useState(false);
   const [exhausted, setExhausted] = useState(false);
   // True only while a refreshNonce-triggered catch-up tick is in flight
-  // (see the tail poll below). The chart shows an "Updating…" pill for
-  // exactly this window — the existing candles stay put, so there is no
+  // (see the tail poll below). The header live dot spins for exactly
+  // this window — the existing candles stay put, so there is no
   // skeleton, just a signal that the newest ones are being drawn.
   const [catchingUp, setCatchingUp] = useState(false);
   // Last refreshNonce the tail-poll effect saw. A bump means "the app was
@@ -257,9 +256,9 @@ export function useLazyTickerHistory(opts: {
   // when the nonce bumps would otherwise let its (older) window win the
   // overlap and undo the catch-up until the next poll.
   const tickSeq = useRef(0);
-  // Seq of the tick that turned the "Updating…" pill on (0 = none). Only
+  // Seq of the tick that turned the header spinner on (0 = none). Only
   // that tick's settle clears it, so a superseded catch-up can't clear a
-  // newer catch-up's pill.
+  // newer catch-up's spinner.
   const catchUpSeq = useRef(0);
   // ticker|period|interval|extendedHours of the last successful initial
   // load. Re-enabling (tab refocus after the 30s blur pause) with the same
@@ -461,7 +460,7 @@ export function useLazyTickerHistory(opts: {
   // >60s away) would otherwise leave its newest bar stale until the
   // history key changes. Re-fetch just the tail window and merge it in:
   // same shape as the tail poll, no spinner, no full reload. It reports
-  // itself as a catch-up so the "Updating…" pill shows for it too.
+  // itself as a catch-up so the header live dot spins for it too.
   const prevDailyNonce = useRef(refreshNonce);
   useEffect(() => {
     if (!enabled || intraday) return;

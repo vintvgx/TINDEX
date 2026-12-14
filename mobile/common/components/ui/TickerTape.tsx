@@ -17,7 +17,7 @@
  *   • Movers modes — price colored green/red by the day's percent change.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { View, Text, Animated, Easing, StyleSheet, Pressable } from 'react-native';
+import { View, Text, Animated, Easing, StyleSheet, Pressable, ActivityIndicator } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -127,6 +127,71 @@ function SellStatusLine({ status, colors }: { status: SellStatus; colors: Return
         {label}
       </Text>
       <Text style={[styles.dot, { color: colors.tapeMuted }]}>•</Text>
+    </View>
+  );
+}
+
+/**
+ * The tape's live dot in chart mode. While the chart is catching up
+ * (away-gap candles fetching, or the post-foreground hold until the
+ * first fresh tick) the dot is a spinner; when the catch-up clears,
+ * the spinner contracts and fades as the solid dot grows through it —
+ * one object settling into "live and accurate", not a swap. The
+ * settled dot (and the spinner) keep orbDotColor, so the ORB hub
+ * health meaning is continuous through the morph.
+ *
+ * The layout box is exactly styles.liveDot in both states — the
+ * spinner is centered on it and overflows visually — so the symbol
+ * and price never shift when it toggles.
+ */
+function LiveDotIndicator({ updating, dotColor }: { updating: boolean; dotColor: string }) {
+  // 0 = spinner (updating), 1 = settled dot. Starts at the correct end
+  // so mounting mid-state doesn't animate.
+  const settle = useRef(new Animated.Value(updating ? 0 : 1)).current;
+  // The spinner keeps spinning through the settle morph and only stops
+  // once the dot has fully formed.
+  const [spinning, setSpinning] = useState(updating);
+  const firstRender = useRef(true);
+  useEffect(() => {
+    if (firstRender.current) { firstRender.current = false; return; }
+    if (updating) setSpinning(true);
+    const anim = Animated.timing(settle, {
+      toValue: updating ? 0 : 1,
+      // Settling into the dot is the deliberate, slower morph; spinning
+      // back up is quick so a new catch-up reads immediately.
+      duration: updating ? 200 : 550,
+      easing: updating ? Easing.out(Easing.quad) : Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    anim.start(({ finished }) => {
+      if (finished && !updating) setSpinning(false);
+    });
+    // A rapid re-flip stops this run mid-flight; the next effect run
+    // animates from wherever the value sits to the new target, so the
+    // final state always matches `updating`.
+    return () => anim.stop();
+  }, [updating, settle]);
+
+  const spinnerOpacity = settle.interpolate({ inputRange: [0, 0.6], outputRange: [1, 0], extrapolate: 'clamp' });
+  const spinnerScale = settle.interpolate({ inputRange: [0, 1], outputRange: [0.7, 0.4] });
+  const dotOpacity = settle.interpolate({ inputRange: [0.35, 1], outputRange: [0, 1], extrapolate: 'clamp' });
+  const dotScale = settle.interpolate({ inputRange: [0, 0.7, 1], outputRange: [0.3, 1.12, 1] });
+
+  return (
+    <View
+      style={styles.liveDot}
+      accessibilityLabel={updating ? 'Chart updating' : 'Chart live'}
+    >
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.liveDotSpinner, { opacity: spinnerOpacity, transform: [{ scale: spinnerScale }] }]}
+      >
+        <ActivityIndicator size="small" color={dotColor} animating={spinning} hidesWhenStopped={false} />
+      </Animated.View>
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.liveDotSolid, { backgroundColor: dotColor, opacity: dotOpacity, transform: [{ scale: dotScale }] }]}
+      />
     </View>
   );
 }
@@ -436,7 +501,14 @@ export function TickerTape() {
         accessibilityRole="button"
         accessibilityLabel={showChartInfo ? `Ticker tape: ${chartInfo?.ticker}` : `Ticker tape: ${mode.label}. Tap to change, hold for live account summary.`}
       >
-        <View style={[styles.liveDot, { backgroundColor: orbDotColor }]} />
+        {showChartInfo ? (
+          /* Chart mode: the dot doubles as the catch-up indicator — it
+             spins while the chart updates, then settles into the solid
+             dot. Marquee mode keeps the plain health dot. */
+          <LiveDotIndicator updating={chartInfo?.updating ?? false} dotColor={orbDotColor} />
+        ) : (
+          <View style={[styles.liveDot, { backgroundColor: orbDotColor }]} />
+        )}
 
         {showChartInfo && chartInfo ? (
           /* Charts-tab headline — ticker left, price/change/signal right */
@@ -655,6 +727,29 @@ const styles = StyleSheet.create({
     marginLeft: 12,
     marginRight: 4,
     zIndex: 2,
+  },
+  // LiveDotIndicator layers, centered on the 6px dot box above. The
+  // spinner's layout box is 20px (ActivityIndicator "small"); the -7
+  // offsets center it on the dot, and its scale animation brings the
+  // visual size down to ~14px so it sits in the dot's footprint
+  // without moving the symbol. No overflow:hidden on the parent —
+  // the spinner must be allowed to paint outside the 6px box.
+  liveDotSpinner: {
+    position: 'absolute',
+    left: -7,
+    top: -7,
+    width: 20,
+    height: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  liveDotSolid: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   skeletonRow: {
     ...StyleSheet.absoluteFillObject,

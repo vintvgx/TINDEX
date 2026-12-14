@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, ScrollView, TouchableOpacity, Pressable, LayoutAnimation, Platform, UIManager,
-  LayoutChangeEvent, useWindowDimensions, Alert, AppState, ActivityIndicator,
+  LayoutChangeEvent, useWindowDimensions, Alert, AppState,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams } from 'expo-router';
@@ -272,10 +272,11 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
   // After ANY backgrounding the forming bar is held until a fresh tick
   // arrives (the streams clear their last price on background — see
   // useChartLiveStream / MarketStreamContext — so TVChart has no fresh
-  // price to seed it from). The "Updating…" pill stays up until that
-  // first fresh tick lands, not just until the history poll does (Dec 7:
-  // the pill cleared the moment the poll landed, exactly when the stale
-  // $721.69 price re-seeded the forming bar). The 60s threshold above
+  // price to seed it from). The header live dot (TickerTape) keeps
+  // spinning until that first fresh tick lands, not just until the
+  // history poll does (Dec 7: the old "Updating…" pill cleared the
+  // moment the poll landed, exactly when the stale $721.69 price
+  // re-seeded the forming bar). The 60s threshold above
   // still governs the history catch-up only; the forming-bar hold has no
   // threshold — any backgrounding gets it.
   const [awaitingFreshAfterForeground, setAwaitingFreshAfterForeground] = useState(false);
@@ -297,8 +298,9 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
     });
     return () => sub.remove();
   }, []);
-  // Safety: never leave the pill stuck if the stream never comes back
-  // fresh (e.g. a dead connection) — 15s is long past a normal reconnect.
+  // Safety: never leave the header spinner stuck if the stream never
+  // comes back fresh (e.g. a dead connection) — 15s is long past a
+  // normal reconnect.
   useEffect(() => {
     if (!awaitingFreshAfterForeground) return;
     const t = setTimeout(() => setAwaitingFreshAfterForeground(false), 15_000);
@@ -332,7 +334,7 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
   });
   // Legacy engine: same away-gap catch-up, via the query's own refetch.
   // The refetch promise settles when the missing candles land, so the
-  // "Updating…" pill (below) shows for exactly that window.
+  // header live-dot spinner shows for exactly that window.
   const [legacyCatchingUp, setLegacyCatchingUp] = useState(false);
   useEffect(() => {
     if (awayReloadNonce === 0) return;
@@ -1080,6 +1082,7 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
             tapeSignal={tapeSignal}
             tapeLens={tapeLens}
             tapeLoading={tickerLoading && !stockData}
+            tapeUpdating={lazyHistory.catchingUp || legacyCatchingUp || awaitingFreshAfterForeground}
             onSignalPress={openContracts}
             onTickerPress={openSearch}
             setTapeInfo={setTapeInfo}
@@ -1165,19 +1168,6 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
               )
             )}
           />
-        )}
-        {/* Away catch-up in flight (Fix D): the missing candles are being
-            fetched right now. A small pill, not a skeleton — the existing
-            candles are still valid, this only says the newest ones are
-            being drawn. Drops down when the alert pill is showing so the
-            two never stack. */}
-        {(lazyHistory.catchingUp || legacyCatchingUp || awaitingFreshAfterForeground) && (
-          <View style={{ position: 'absolute', top: tappedAlert ? 64 : 16, left: 0, right: 0, alignItems: 'center' }} pointerEvents="none">
-            <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: colors.card, borderRadius: 10, borderWidth: 1, borderColor: colors.border, paddingVertical: 6, paddingHorizontal: 12, gap: 8 }}>
-              <ActivityIndicator size="small" color={colors.textSecondary} />
-              <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>Updating…</Text>
-            </View>
-          </View>
         )}
         {/* Tapped alert line → TradingView-style pill with delete. */}
         {tappedAlert && (
@@ -1318,7 +1308,7 @@ const TAPE_PUBLISH_MS = 1_000;
  * Alpaca connection falls back instantly) or the last REST snapshot.
  */
 function ChartLivePane({
-  ticker, stockData, tapeActive, streamActive = true, tapeSignal, tapeLens, tapeLoading, onSignalPress, onTickerPress, setTapeInfo, renderChart,
+  ticker, stockData, tapeActive, streamActive = true, tapeSignal, tapeLens, tapeLoading, tapeUpdating, onSignalPress, onTickerPress, setTapeInfo, renderChart,
   isBrief = false, onStreamFresh,
 }: {
   ticker: string;
@@ -1331,12 +1321,15 @@ function ChartLivePane({
   tapeSignal: ChartTapeInfo['signal'];
   tapeLens: ChartTapeLens | null;
   tapeLoading: boolean;
+  /** Chart catch-up in flight — the tape's live dot spins while true
+   *  and settles back into the solid dot when it clears. */
+  tapeUpdating: boolean;
   onSignalPress: () => void;
   onTickerPress: () => void;
   setTapeInfo: (info: ChartTapeInfo | null) => void;
   renderChart: (live: ChartLiveValues) => React.ReactNode;
   /** Called the moment the stream price is fresh again — lets the parent
-   *  clear the post-foreground "Updating…" hold (see
+   *  clear the post-foreground header-spinner hold (see
    *  awaitingFreshAfterForeground). */
   onStreamFresh?: () => void;
 }) {
@@ -1350,7 +1343,7 @@ function ChartLivePane({
   const resolvedLivePrice = streamPrice ?? stockData?.current_price ?? null;
 
   // Report the first fresh tick after a foreground (or any reconnect) so
-  // the parent can drop its "Updating…" hold — the forming bar is only
+  // the parent can drop its header-spinner hold — the forming bar is only
   // re-seeded from a fresh tick, so this is also the moment the latest
   // candle becomes trustworthy again.
   useEffect(() => {
@@ -1404,12 +1397,13 @@ function ChartLivePane({
       signal: tapeSignal,
       lens: tapeLens,
       loading: tapeLoading,
+      updating: tapeUpdating,
       brief: isBrief,
       onSignalPress,
       onTickerPress,
     });
     return () => setTapeInfo(null);
-  }, [tapeActive, ticker, tapePrice, tapeSignal, tapeLens, tapeLoading, isBrief, onSignalPress, onTickerPress, setTapeInfo]);
+  }, [tapeActive, ticker, tapePrice, tapeSignal, tapeLens, tapeLoading, tapeUpdating, isBrief, onSignalPress, onTickerPress, setTapeInfo]);
 
   return <>{renderChart({ streamPrice, streamPriceAt, resolvedLivePrice, displayPositive })}</>;
 }
