@@ -386,3 +386,62 @@ def test_push_data_carries_news_item_id(env):
     fake_notifier.notify_briefing_news.assert_called_once()
     kwargs = fake_notifier.notify_briefing_news.call_args.kwargs
     assert kwargs["data"]["news_item_id"] == item_id
+
+
+def test_daily_publish_verdict_validation(env):
+    """H/B/S confluence contract: verdict+confluence optional as a set,
+    but malformed values are rejected with a clear error."""
+    client, _ = env
+
+    def publish(payload):
+        return client.post("/briefing/daily",
+                           json={"date": "2026-12-16", "payload": payload,
+                                 "silent": True},
+                           headers=HEADERS)
+
+    # Well-formed verdicts on holdings and swap candidates publish and
+    # round-trip untouched (payload is JSONB pass-through).
+    ok = {"holdings": [{"ticker": "ONDS", "avg_cost": 9.72, "price": 3.73,
+                        "day_pct": -1.2, "direction": "falling",
+                        "direction_label": "falling 3w",
+                        "verdict": "H", "confluence": 5,
+                        "why": "Floor holds at 800 shares."},
+                       {"ticker": "VOO", "verdict": "H", "confluence": 9}],
+          "swap_watch": [{"holding_ticker": "OCGN", "candidate_ticker": "SLS",
+                          "verdict": "B", "confluence": 5,
+                          "why": "Already won its binary."}]}
+    resp = publish(ok)
+    assert resp.status_code == 200
+    latest = client.get("/briefing/daily").get_json()["data"]
+    assert latest["payload"]["holdings"][0]["verdict"] == "H"
+    assert latest["payload"]["holdings"][0]["confluence"] == 5
+    assert latest["payload"]["swap_watch"][0]["verdict"] == "B"
+
+    # No verdict at all (pre-H/B/S payloads) still publishes.
+    assert publish({"holdings": [{"ticker": "IREN"}]}).status_code == 200
+
+    bad_cases = [
+        ({"holdings": [{"ticker": "IREN", "verdict": "X",
+                        "confluence": 5}]}, "verdict"),
+        ({"holdings": [{"ticker": "IREN", "verdict": "S"}]}, "confluence"),
+        ({"holdings": [{"ticker": "IREN", "verdict": "S",
+                        "confluence": 0}]}, "confluence"),
+        ({"holdings": [{"ticker": "IREN", "verdict": "S",
+                        "confluence": 11}]}, "confluence"),
+        ({"holdings": [{"ticker": "IREN", "verdict": "S",
+                        "confluence": 7.5}]}, "confluence"),
+        ({"holdings": [{"ticker": "IREN", "verdict": "S",
+                        "confluence": "7"}]}, "confluence"),
+        ({"holdings": [{"ticker": "IREN", "verdict": "S",
+                        "confluence": True}]}, "confluence"),
+        ({"holdings": [{"ticker": "IREN", "confluence": 99}]}, "confluence"),
+        ({"swap_watch": [{"holding_ticker": "OCGN",
+                          "candidate_ticker": "SLS",
+                          "verdict": "buy", "confluence": 5}]}, "verdict"),
+        ({"holdings": [{"ticker": "IREN", "direction": "up"}]}, "direction"),
+        ({"holdings": ["IREN"]}, "object"),
+    ]
+    for payload, needle in bad_cases:
+        resp = publish(payload)
+        assert resp.status_code == 400, payload
+        assert needle in resp.get_json()["error"], payload

@@ -66,11 +66,30 @@ export interface BriefingPortfolio {
   };
 }
 
+/** H/B/S verdict: Hold / Buy / Sell. Confluence 1-10 = how imperative,
+ *  scored from checkpoints, news pertinence, price vs average, and the
+ *  Swap Watch gap. Imperative, not probability. */
+export type BriefingVerdict = 'H' | 'B' | 'S';
+
+export type BriefingDirection = 'rising' | 'falling' | 'flat';
+
 export interface BriefingHolding {
   ticker: string;
   price?: number;
+  /** Kareem's average cost; null/absent when unknown (row shows price only). */
+  avg_cost?: number | null;
+  day_pct?: number;
+  /** Legacy alias for day_pct; generator may send either. */
   day_change_pct?: number;
   week_change_pct?: number;
+  direction?: BriefingDirection;
+  /** e.g. "rising 2w" — falls back to the bare direction word. */
+  direction_label?: string;
+  verdict?: BriefingVerdict;
+  /** 1-10, required whenever verdict is present (validated on publish). */
+  confluence?: number;
+  /** One line: why this verdict at this score. */
+  why?: string;
   /** e.g. "Thesis intact" | "Watch" | "Proof pending". */
   thesis_status?: string;
   /** One line: what changed. Quiet names say "Nothing material". */
@@ -90,6 +109,10 @@ export interface BriefingSwapWatch {
   candidate_start_price?: number;
   holding_since_start_pct?: number;
   candidate_since_start_pct?: number;
+  /** Candidate verdict, typically a B-score; same H/B/S contract. */
+  verdict?: BriefingVerdict;
+  confluence?: number;
+  why?: string;
 }
 
 export interface BriefingCheckpoint {

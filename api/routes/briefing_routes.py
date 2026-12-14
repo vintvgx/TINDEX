@@ -397,6 +397,40 @@ def list_news():
 
 _DAILY_LIST_KEYS = ("attention", "holdings", "swap_watch", "upcoming",
                     "notes", "checkpoints")
+_VERDICTS = ("H", "B", "S")
+_DIRECTIONS = ("rising", "falling", "flat")
+
+
+def _validate_verdicts(payload):
+    """H/B/S confluence contract: holdings[] and swap_watch[] items may
+    carry verdict (H|B|S) + confluence (int 1-10, how imperative) + why.
+    Optional as a set — old payloads without them publish fine — but a
+    present verdict must be well-formed, and a present confluence must
+    be in range even without a verdict. Returns an error string or None.
+    """
+    for key in ("holdings", "swap_watch"):
+        for i, item in enumerate(payload.get(key) or []):
+            if not isinstance(item, dict):
+                return f"payload.{key}[{i}] must be an object"
+            verdict = item.get("verdict")
+            confluence = item.get("confluence")
+            if verdict is not None and verdict not in _VERDICTS:
+                return (f"payload.{key}[{i}].verdict must be one of "
+                        f"H, B, S (got {verdict!r})")
+            if verdict is not None and confluence is None:
+                return (f"payload.{key}[{i}].confluence is required "
+                        f"when verdict is present (int 1-10)")
+            if confluence is not None and (
+                    isinstance(confluence, bool)
+                    or not isinstance(confluence, int)
+                    or not 1 <= confluence <= 10):
+                return (f"payload.{key}[{i}].confluence must be an "
+                        f"int 1-10 (got {confluence!r})")
+            direction = item.get("direction")
+            if direction is not None and direction not in _DIRECTIONS:
+                return (f"payload.{key}[{i}].direction must be one of "
+                        f"rising, falling, flat (got {direction!r})")
+    return None
 
 
 @bp.route("/daily", methods=["POST"])
@@ -422,6 +456,9 @@ def publish_daily():
     for key in _DAILY_LIST_KEYS:
         if key in payload and not isinstance(payload[key], list):
             return _err(f"payload.{key} must be an array")
+    verdict_error = _validate_verdicts(payload)
+    if verdict_error:
+        return _err(verdict_error)
     payload = {
         "version": payload.get("version", "briefing-v2"),
         "portfolio": payload.get("portfolio") or {},
