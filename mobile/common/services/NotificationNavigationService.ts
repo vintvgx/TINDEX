@@ -59,6 +59,11 @@ export function navigateFromNotification(data: NotificationData | undefined | nu
 
   const params: Record<string, string> = {};
   if (SECTION_BY_SCREEN[screen])    params.section = SECTION_BY_SCREEN[screen];
+  // Briefing v2 pushes carry which Brief view to open (daily | news);
+  // the pager consumes `section`, the Brief screen reads this one.
+  if (screen === 'brief' && data.section != null) {
+    params.briefing_section = String(data.section);
+  }
   if (data.symbol != null)          params.symbol = String(data.symbol);
   if (data.paper_mode != null)      params.paper_mode = String(data.paper_mode);
   if (data.review_date != null)     params.review_date = String(data.review_date);

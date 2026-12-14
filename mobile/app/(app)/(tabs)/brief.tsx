@@ -1,63 +1,65 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  View, Text, ScrollView, SafeAreaView, TouchableOpacity, ActivityIndicator, StyleSheet, RefreshControl,
+  View, Text, ScrollView, SafeAreaView, TouchableOpacity, ActivityIndicator,
+  StyleSheet, RefreshControl, TextInput, Linking, Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useThemeColors } from '@/lib/useColorScheme';
-import { useMorningBrief } from '@/hooks/queries/brief/useMorningBrief';
-import { BriefPlayCard } from '@/common/components/brief/BriefPlayCard';
-import { fmtEtTime } from '@/lib/formatEtTime';
-import { BriefReviewModal } from '@/common/components/brief/BriefReviewModal';
-import { useBriefConfig } from '@/hooks/queries/brief/useBriefReview';
-import type { BriefPlay, MorningBrief } from '@/common/types/morningBrief';
+import {
+  useAddTrackedName, useBriefingDaily, useBriefingNews, useBriefingSettings,
+  useRemoveTrackedName, useTrackedNames, useUpdateBriefingSettings,
+} from '@/hooks/queries/brief/useBriefingV2';
+import type {
+  BriefingDailyItem, BriefingNewsItem, BriefingSwapWatch, TrackedNameKind,
+} from '@/common/types/briefing';
 
 interface Props {
   /** True inside the ORB tab's pager — hides the back arrow and title. */
   embedded?: boolean;
 }
 
-const PHASE_LABEL: Record<MorningBrief['phase'], string> = {
-  build: 'Built 9:00 · re-scores 9:10 / 9:20 · locks 9:28',
-  rescore: 'Re-scored · locks at 9:28',
-  lock: 'Locked · entries 9:30–10:00',
-};
+type BriefingView = 'daily' | 'news' | 'settings';
+const VIEWS: { key: BriefingView; label: string }[] = [
+  { key: 'daily', label: 'Daily' },
+  { key: 'news', label: 'News' },
+  { key: 'settings', label: 'Settings' },
+];
 
 /**
- * Morning Brief (TODO 8 part 2) — today's top-4 setups from
- * api/services/brief/brief_service.py. Each card shows the if/then setup
- * and, once a play triggers, its confirm card or limit-order tracker.
- * Tapping a play opens the Charts tab on that ticker with its trigger /
- * target / invalid lines drawn over the zones.
+ * Briefing v2 "Your Book" (0.8.16) — holdings Daily + pertinence-scored
+ * news + Swap Watch, replacing the retired options-plays morning brief.
+ * News scoring >= threshold pushes immediately; below it, the story is
+ * a note in the next Daily. Push taps deep-link here with
+ * ?briefing_section=news (NotificationNavigationService).
  */
-export default function MorningBriefScreen({ embedded = false }: Props) {
+export default function BriefingScreen({ embedded = false }: Props) {
   const colors = useThemeColors();
-  const { data: brief, isLoading, error, refetch, dataUpdatedAt } = useMorningBrief();
+  const params = useLocalSearchParams<{ briefing_section?: string }>();
+  const [view, setView] = useState<BriefingView>('daily');
   const [refreshing, setRefreshing] = useState(false);
-  const [reviewOpen, setReviewOpen] = useState(false);
-  const { data: config } = useBriefConfig();
-  const cfg = config?.settings;
 
-  // Server-clock offset for the countdowns (confirm window, limit timeout).
-  const clockOffsetMs = brief?.server_time ? brief.server_time * 1000 - dataUpdatedAt : 0;
+  useEffect(() => {
+    const s = params.briefing_section;
+    if (s === 'daily' || s === 'news' || s === 'settings') setView(s);
+  }, [params.briefing_section]);
+
+  const daily = useBriefingDaily();
+  const news = useBriefingNews();
+  const settings = useBriefingSettings();
+  const tracked = useTrackedNames();
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    try { await refetch(); } finally { setRefreshing(false); }
-  }, [refetch]);
-
-  const openChart = useCallback((play: BriefPlay) => {
-    router.push({ pathname: '/(app)/(tabs)/charts', params: { ticker: play.ticker } });
+    try {
+      await Promise.allSettled([
+        daily.refetch(), news.refetch(), settings.refetch(), tracked.refetch(),
+      ]);
+    } finally {
+      setRefreshing(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const plays = brief?.plays ?? [];
-  const live = plays.filter(p => ['checking', 'awaiting_confirmation', 'working'].includes(p.status));
-  const rest = plays.filter(p => !live.includes(p));
-  // "As of" = when the reads were taken, never updated_at — that's stamped on
-  // every save, incl. post-lock status changes (PR #121 thread 4). Newest
-  // play read wins; generated_at (first build) when no play carries one.
-  const asOf = plays.map(p => p.entry_check?.as_of).filter((t): t is string => !!t && !Number.isNaN(Date.parse(t)))
-    .sort((a, b) => Date.parse(a) - Date.parse(b)).pop() ?? brief?.generated_at ?? null;
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }}>
@@ -66,115 +68,645 @@ export default function MorningBriefScreen({ embedded = false }: Props) {
           <TouchableOpacity onPress={() => router.back()} hitSlop={12}>
             <Ionicons name="arrow-back" size={22} color={colors.text} />
           </TouchableOpacity>
-          <Text style={[styles.title, { color: colors.text }]}>Morning Brief</Text>
+          <Text style={[styles.title, { color: colors.text }]}>Your Book</Text>
           <View style={{ width: 22 }} />
         </View>
       )}
+
+      <View style={[styles.segmented, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+        {VIEWS.map(v => (
+          <TouchableOpacity
+            key={v.key}
+            onPress={() => setView(v.key)}
+            style={[styles.segment, view === v.key && { backgroundColor: colors.accent }]}
+          >
+            <Text style={{
+              color: view === v.key ? colors.accentForeground : colors.textSecondary,
+              fontWeight: '700', fontSize: 13,
+            }}>
+              {v.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
 
       <ScrollView
         contentContainerStyle={styles.content}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.accent} />}
       >
-        <TouchableOpacity
-          onPress={() => setReviewOpen(true)}
-          activeOpacity={0.8}
-          style={[styles.reviewBtn, { borderColor: colors.border, backgroundColor: colors.surface }]}
-        >
-          <Ionicons name="flask-outline" size={16} color={colors.accent} />
-          <Text style={[styles.reviewText, { color: colors.text }]}>Paper-testing review & thresholds</Text>
-          <Ionicons name="chevron-forward" size={16} color={colors.textTertiary} />
-        </TouchableOpacity>
-
-        {isLoading ? (
-          <ActivityIndicator color={colors.accent} style={{ marginTop: 40 }} />
-        ) : error ? (
-          <Empty icon="cloud-offline-outline" text={(error as Error).message} colors={colors} />
-        ) : !brief ? (
-          <Empty
-            icon="sunny-outline"
-            text="No brief yet today. It builds at 9:00 ET from your ORB-follow list and pushes the top 4 setups."
-            colors={colors}
-          />
-        ) : (
-          <>
-            <View style={[styles.summary, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-              <View style={styles.summaryRow}>
-                <Ionicons name={brief.locked ? 'lock-closed' : 'sunny'} size={14} color={brief.locked ? colors.accent : '#F59E0B'} />
-                <Text style={[styles.summaryTitle, { color: colors.text }]}>{PHASE_LABEL[brief.phase]}</Text>
-              </View>
-              {/* A frozen morning read must never pass for live (spec §2.2). */}
-              <Text style={[styles.summaryNote, { color: colors.textSecondary, fontWeight: '600' }]}>
-                Brief as of {fmtEtTime(asOf)} ET · {brief.phase === 'build' ? 'premarket snapshot' : brief.locked ? 'locked snapshot' : 're-scored snapshot'} — the chart's live read may differ
-              </Text>
-              <Text style={[styles.summaryNote, { color: colors.textSecondary }]}>
-                Paper only · score ≥ {cfg?.min_setup_score ?? 80} + Technicals Gate ENTER · 0DTE ·{' '}
-                {cfg?.max_losses_per_day ?? 2} losses ends the day · max {cfg?.max_open_trades ?? 2} open
-              </Text>
-            </View>
-
-            {brief.correlation_label ? (
-              <View style={[styles.banner, { backgroundColor: '#F59E0B14', borderColor: '#F59E0B55' }]}>
-                <Ionicons name="git-merge-outline" size={14} color="#F59E0B" />
-                <Text style={[styles.bannerText, { color: '#F59E0B' }]}>{brief.correlation_label}</Text>
-              </View>
-            ) : null}
-
-            {plays.length === 0 ? (
-              <Empty icon="search-outline" text="No qualifying setups this morning." colors={colors} />
-            ) : (
-              <View style={{ gap: 12 }}>
-                {[...live, ...rest].map(p => (
-                  <BriefPlayCard key={p.ticker} play={p} colors={colors} clockOffsetMs={clockOffsetMs}
-                    onOpenChart={openChart} settings={cfg} />
-                ))}
-              </View>
-            )}
-
-            {brief.blocked.length > 0 && (
-              <View style={{ gap: 6 }}>
-                <Text style={[styles.sectionTitle, { color: colors.textSecondary }]}>Blocked</Text>
-                {brief.blocked.map(b => (
-                  <View key={b.ticker} style={styles.blockedRow}>
-                    <Text style={[styles.blockedTicker, { color: colors.text }]}>{b.ticker}</Text>
-                    <Text style={[styles.blockedReason, { color: colors.textTertiary }]}>{b.reason}</Text>
-                  </View>
-                ))}
-              </View>
-            )}
-          </>
+        {view === 'daily' && (
+          <DailyView colors={colors} daily={daily} tracked={tracked} />
+        )}
+        {view === 'news' && <NewsView colors={colors} news={news} />}
+        {view === 'settings' && (
+          <SettingsView colors={colors} settings={settings} tracked={tracked} />
         )}
         <View style={{ height: 60 }} />
       </ScrollView>
-      <BriefReviewModal visible={reviewOpen} onClose={() => setReviewOpen(false)} />
     </SafeAreaView>
   );
 }
 
-function Empty({ icon, text, colors }: { icon: keyof typeof Ionicons.glyphMap; text: string; colors: any }) {
+// ── Daily ───────────────────────────────────────────────────────────────────
+
+function DailyView({ colors, daily, tracked }: any) {
+  const payload = daily.data?.payload;
+  const swapFromTracked: BriefingSwapWatch[] = useMemo(
+    () => (tracked.data ?? [])
+      .filter((t: any) => t.kind === 'swap_candidate')
+      .map((t: any) => ({
+        holding_ticker: t.replaces_ticker ?? '—',
+        candidate_ticker: t.ticker,
+        reasoning: t.reasoning ?? undefined,
+      })),
+    [tracked.data],
+  );
+  const swapWatch: BriefingSwapWatch[] =
+    payload?.swap_watch?.length ? payload.swap_watch : swapFromTracked;
+
+  if (daily.isLoading && !daily.data) {
+    return <Loading colors={colors} text="Loading your Daily…" />;
+  }
+  if (daily.error && !daily.data) {
+    return <Empty colors={colors} icon="cloud-offline-outline"
+      text={`Couldn't load the Daily: ${(daily.error as Error).message}`} />;
+  }
+
+  const portfolio = payload?.portfolio ?? {};
+  const goalPct = portfolio.goal_progress_pct
+    ?? (portfolio.value && portfolio.goal_target
+      ? (portfolio.value / portfolio.goal_target) * 100 : undefined);
+
+  return (
+    <View style={{ gap: 14 }}>
+      {!payload ? (
+        <Empty colors={colors} icon="sunny-outline"
+          text="No Daily yet. The first one publishes on the next weekday morning — holdings, Swap Watch, and what needs your attention. News scoring 7+ still pushes the moment it lands." />
+      ) : (
+        <>
+          {/* Latest Daily, clearly dated — never dressed as live. */}
+          <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+            <Text style={[styles.cardLabel, { color: colors.textSecondary }]}>
+              Your Book · {formatDate(daily.data.date)}
+              {isTodayEt(daily.data.date) ? '' : ' · latest Daily'}
+            </Text>
+            {portfolio.value != null && (
+              <Text style={[styles.portfolioValue, { color: colors.text }]}>
+                ${portfolio.value.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                {portfolio.day_change_pct != null && (
+                  <Text style={{ color: pctColor(portfolio.day_change_pct, colors), fontSize: 15 }}>
+                    {'  '}{fmtPct(portfolio.day_change_pct)} today
+                  </Text>
+                )}
+              </Text>
+            )}
+            {goalPct != null && (
+              <>
+                <View style={[styles.goalTrack, { backgroundColor: colors.border }]}>
+                  <View style={[styles.goalFill, {
+                    backgroundColor: colors.accent,
+                    width: `${Math.max(0, Math.min(100, goalPct))}%`,
+                  }]} />
+                </View>
+                <Text style={[styles.small, { color: colors.textSecondary }]}>
+                  {goalPct.toFixed(0)}% of ${((portfolio.goal_target ?? 100000) / 1000).toFixed(0)}K by end of 2027
+                </Text>
+              </>
+            )}
+            {payload.macro ? (
+              <Text style={[styles.small, { color: colors.textSecondary }]}>{payload.macro}</Text>
+            ) : null}
+          </View>
+
+          {payload.attention.length > 0 && (
+            <Section colors={colors} title="Needs your attention">
+              {payload.attention.map((item: BriefingDailyItem, i: number) => (
+                <DailyItemRow key={i} colors={colors} item={item} />
+              ))}
+            </Section>
+          )}
+
+          <Section colors={colors} title="Holdings">
+            {payload.holdings.length === 0 ? (
+              <Text style={[styles.small, { color: colors.textSecondary }]}>No holdings in this Daily.</Text>
+            ) : payload.holdings.map((h: any) => (
+              <View key={h.ticker} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.ticker, { color: colors.text }]}>
+                    {h.ticker}
+                    {h.price != null && (
+                      <Text style={{ color: colors.textSecondary, fontWeight: '500' }}>
+                        {'  '}${h.price.toFixed(2)}
+                      </Text>
+                    )}
+                  </Text>
+                  {h.day_change_pct != null && (
+                    <Text style={{ color: pctColor(h.day_change_pct, colors), fontWeight: '700' }}>
+                      {fmtPct(h.day_change_pct)}
+                    </Text>
+                  )}
+                </View>
+                <View style={styles.rowBetween}>
+                  {h.thesis_status ? <ThesisChip colors={colors} status={h.thesis_status} /> : <View />}
+                  {h.week_change_pct != null && (
+                    <Text style={[styles.small, { color: colors.textTertiary }]}>
+                      {fmtPct(h.week_change_pct)} this week
+                    </Text>
+                  )}
+                </View>
+                {h.note ? (
+                  <Text style={[styles.small, { color: colors.textSecondary }]}>{h.note}</Text>
+                ) : null}
+              </View>
+            ))}
+          </Section>
+        </>
+      )}
+
+      {swapWatch.length > 0 && (
+        <Section colors={colors} title="Swap Watch">
+          <Text style={[styles.small, { color: colors.textTertiary }]}>
+            Replacement candidates tracked alongside your holdings. Evidence, not sell orders.
+          </Text>
+          {swapWatch.map((s, i) => (
+            <View key={i} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.ticker, { color: colors.text }]}>
+                  {s.holding_ticker} <Text style={{ color: colors.accent }}>→</Text> {s.candidate_ticker}
+                </Text>
+                {(s.holding_day_change_pct != null || s.candidate_day_change_pct != null) && (
+                  <Text style={[styles.small, { color: colors.textSecondary }]}>
+                    {s.holding_day_change_pct != null && (
+                      <Text style={{ color: pctColor(s.holding_day_change_pct, colors) }}>
+                        {fmtPct(s.holding_day_change_pct)}
+                      </Text>
+                    )}
+                    {' vs '}
+                    {s.candidate_day_change_pct != null && (
+                      <Text style={{ color: pctColor(s.candidate_day_change_pct, colors) }}>
+                        {fmtPct(s.candidate_day_change_pct)}
+                      </Text>
+                    )}
+                  </Text>
+                )}
+              </View>
+              {s.reasoning ? (
+                <Text style={[styles.small, { color: colors.textSecondary }]}>{s.reasoning}</Text>
+              ) : null}
+              {s.caveat ? (
+                <Text style={[styles.small, { color: colors.warning }]}>{s.caveat}</Text>
+              ) : null}
+            </View>
+          ))}
+        </Section>
+      )}
+
+      {payload && payload.upcoming.length > 0 && (
+        <Section colors={colors} title="Coming up">
+          {payload.upcoming.map((u: any, i: number) => (
+            <View key={i} style={styles.upcomingRow}>
+              <Text style={[styles.upcomingDate, { color: colors.accent }]}>
+                {u.date ? formatDate(u.date) : '—'}
+              </Text>
+              <Text style={[styles.small, { color: colors.text, flex: 1 }]}>
+                {u.ticker ? `${u.ticker} · ` : ''}{u.label}
+              </Text>
+            </View>
+          ))}
+        </Section>
+      )}
+
+      {payload && payload.notes.length > 0 && (
+        <Section colors={colors} title="Notes">
+          {payload.notes.map((item: BriefingDailyItem, i: number) => (
+            <DailyItemRow key={i} colors={colors} item={item} />
+          ))}
+        </Section>
+      )}
+    </View>
+  );
+}
+
+function DailyItemRow({ colors, item }: { colors: any; item: BriefingDailyItem }) {
+  return (
+    <TouchableOpacity
+      disabled={!item.url}
+      onPress={() => item.url && Linking.openURL(item.url)}
+      style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
+    >
+      <View style={styles.rowBetween}>
+        <Text style={[styles.ticker, { color: colors.text }]}>{item.ticker}</Text>
+        {item.score != null && <ScoreBadge colors={colors} score={item.score} />}
+      </View>
+      <Text style={[styles.headline, { color: colors.text }]}>{item.headline}</Text>
+      {item.rationale ? (
+        <Text style={[styles.small, { color: colors.textSecondary }]}>{item.rationale}</Text>
+      ) : null}
+      {item.source ? (
+        <Text style={[styles.small, { color: colors.textTertiary }]}>{item.source}</Text>
+      ) : null}
+    </TouchableOpacity>
+  );
+}
+
+// ── News ────────────────────────────────────────────────────────────────────
+
+function NewsView({ colors, news }: any) {
+  if (news.isLoading && !news.data) {
+    return <Loading colors={colors} text="Loading scored news…" />;
+  }
+  if (news.error && !news.data) {
+    return <Empty colors={colors} icon="cloud-offline-outline"
+      text={`Couldn't load news: ${(news.error as Error).message}`} />;
+  }
+  const items: BriefingNewsItem[] = news.data ?? [];
+  return (
+    <View style={{ gap: 10 }}>
+      <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+        <Text style={[styles.small, { color: colors.textSecondary }]}>
+          Pertinence 1–10, judged against your position and thesis.{'\n'}
+          <Text style={{ color: colors.error, fontWeight: '700' }}>9–10</Text> always pushes ·{' '}
+          <Text style={{ color: colors.warning, fontWeight: '700' }}>7–8</Text> pushes (held overnight) ·{' '}
+          <Text style={{ color: colors.accent, fontWeight: '700' }}>4–6</Text> Daily notes ·{' '}
+          <Text style={{ color: colors.textTertiary, fontWeight: '700' }}>1–3</Text> noise
+        </Text>
+      </View>
+      {items.length === 0 ? (
+        <Empty colors={colors} icon="newspaper-outline"
+          text="No scored news yet. The watcher checks your names through the day — 7+ pushes immediately, the rest lands here and in the Daily notes." />
+      ) : items.map(item => (
+        <TouchableOpacity
+          key={item.id}
+          disabled={!item.url}
+          onPress={() => item.url && Linking.openURL(item.url)}
+          style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
+        >
+          <View style={styles.rowBetween}>
+            <Text style={[styles.ticker, { color: colors.text }]}>{item.ticker}</Text>
+            <ScoreBadge colors={colors} score={item.score} />
+          </View>
+          <Text style={[styles.headline, { color: colors.text }]}>{item.headline}</Text>
+          {item.rationale ? (
+            <Text style={[styles.small, { color: colors.textSecondary }]}>{item.rationale}</Text>
+          ) : null}
+          <View style={styles.rowBetween}>
+            <Text style={[styles.small, { color: colors.textTertiary }]}>
+              {[item.source, fmtTime(item.published_at ?? item.created_at)]
+                .filter(Boolean).join(' · ')}
+            </Text>
+            <Text style={[styles.stateLabel, {
+              color: item.notified ? colors.warning
+                : item.held ? colors.error : colors.textTertiary,
+            }]}>
+              {item.notified ? 'Notified' : item.held ? 'Held for Daily' : 'In daily notes'}
+            </Text>
+          </View>
+        </TouchableOpacity>
+      ))}
+    </View>
+  );
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────
+
+function SettingsView({ colors, settings, tracked }: any) {
+  const update = useUpdateBriefingSettings();
+  const addName = useAddTrackedName();
+  const removeName = useRemoveTrackedName();
+  const [newTicker, setNewTicker] = useState('');
+  const [newKind, setNewKind] = useState<TrackedNameKind>('holding');
+  const [replaces, setReplaces] = useState('');
+
+  if (settings.isLoading && !settings.data) {
+    return <Loading colors={colors} text="Loading settings…" />;
+  }
+  const s = settings.data ?? {
+    pertinence_threshold: 7, quiet_hours_start: '22:00',
+    quiet_hours_end: '07:00', daily_time: '08:00',
+  };
+  const save = (patch: object) =>
+    update.mutate(patch, {
+      onError: (e) => Alert.alert('Couldn’t save', (e as Error).message),
+    });
+
+  const holdings = (tracked.data ?? []).filter((t: any) => t.kind === 'holding');
+  const candidates = (tracked.data ?? []).filter((t: any) => t.kind === 'swap_candidate');
+
+  return (
+    <View style={{ gap: 14 }}>
+      <Section colors={colors} title="Notifications">
+        <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.headline, { color: colors.text }]}>
+              Notify me at {s.pertinence_threshold} and above
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <Stepper colors={colors} label="−"
+                onPress={() => save({ pertinence_threshold: Math.max(1, s.pertinence_threshold - 1) })} />
+              <Stepper colors={colors} label="+"
+                onPress={() => save({ pertinence_threshold: Math.min(10, s.pertinence_threshold + 1) })} />
+            </View>
+          </View>
+          <View style={styles.thresholdTrack}>
+            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => (
+              <TouchableOpacity
+                key={n}
+                onPress={() => save({ pertinence_threshold: n })}
+                style={[styles.thresholdCell, {
+                  backgroundColor: n >= s.pertinence_threshold
+                    ? scoreColor(n, colors) : colors.border,
+                }]}
+              >
+                <Text style={{
+                  fontSize: 11, fontWeight: '700',
+                  color: n >= s.pertinence_threshold ? '#fff' : colors.textTertiary,
+                }}>{n}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <Text style={[styles.small, { color: colors.textSecondary }]}>
+            Below {s.pertinence_threshold}, stories become notes in the next Daily. 9–10 always comes through, even in quiet hours.
+          </Text>
+        </View>
+
+        <TimeRow colors={colors} label="Quiet hours start (ET)"
+          value={s.quiet_hours_start}
+          onSave={v => save({ quiet_hours_start: v })} />
+        <TimeRow colors={colors} label="Quiet hours end (ET)"
+          value={s.quiet_hours_end}
+          onSave={v => save({ quiet_hours_end: v })} />
+        <TimeRow colors={colors} label="Daily publishes (ET, weekdays)"
+          value={s.daily_time}
+          onSave={v => save({ daily_time: v })} />
+      </Section>
+
+      <Section colors={colors} title="Tracked names">
+        {tracked.isLoading && !tracked.data ? (
+          <Loading colors={colors} text="Loading tracked names…" />
+        ) : (
+          <>
+            <Text style={[styles.small, { color: colors.textTertiary }]}>Holdings</Text>
+            {holdings.map((t: any) => (
+              <TrackedRow key={`h-${t.ticker}`} colors={colors} name={t}
+                onRemove={() => removeName.mutate({ ticker: t.ticker, kind: 'holding' })} />
+            ))}
+            <Text style={[styles.small, { color: colors.textTertiary, marginTop: 6 }]}>
+              Swap Watch candidates
+            </Text>
+            {candidates.map((t: any) => (
+              <TrackedRow key={`s-${t.ticker}`} colors={colors} name={t}
+                onRemove={() => removeName.mutate({ ticker: t.ticker, kind: 'swap_candidate' })} />
+            ))}
+          </>
+        )}
+
+        <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+          <Text style={[styles.headline, { color: colors.text }]}>Add a name</Text>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <TextInput
+              value={newTicker}
+              onChangeText={v => setNewTicker(v.toUpperCase())}
+              placeholder="Ticker"
+              placeholderTextColor={colors.textTertiary}
+              autoCapitalize="characters"
+              style={[styles.input, { color: colors.text, borderColor: colors.border, flex: 1 }]}
+            />
+            {newKind === 'swap_candidate' && (
+              <TextInput
+                value={replaces}
+                onChangeText={v => setReplaces(v.toUpperCase())}
+                placeholder="Replaces"
+                placeholderTextColor={colors.textTertiary}
+                autoCapitalize="characters"
+                style={[styles.input, { color: colors.text, borderColor: colors.border, flex: 1 }]}
+              />
+            )}
+          </View>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            {(['holding', 'swap_candidate'] as TrackedNameKind[]).map(kind => (
+              <TouchableOpacity
+                key={kind}
+                onPress={() => setNewKind(kind)}
+                style={[styles.kindChip, {
+                  backgroundColor: newKind === kind ? colors.accent : colors.surface,
+                  borderColor: colors.border,
+                }]}
+              >
+                <Text style={{
+                  fontSize: 12, fontWeight: '700',
+                  color: newKind === kind ? colors.accentForeground : colors.textSecondary,
+                }}>
+                  {kind === 'holding' ? 'Holding' : 'Swap candidate'}
+                </Text>
+              </TouchableOpacity>
+            ))}
+            <TouchableOpacity
+              disabled={!newTicker.trim() || addName.isPending}
+              onPress={() => addName.mutate(
+                {
+                  ticker: newTicker.trim(), kind: newKind,
+                  replaces_ticker: newKind === 'swap_candidate' && replaces.trim()
+                    ? replaces.trim() : undefined,
+                },
+                {
+                  onSuccess: () => { setNewTicker(''); setReplaces(''); },
+                  onError: (e) => Alert.alert('Couldn’t add', (e as Error).message),
+                },
+              )}
+              style={[styles.kindChip, { backgroundColor: colors.accent, borderColor: colors.accent }]}
+            >
+              <Text style={{ fontSize: 12, fontWeight: '700', color: colors.accentForeground }}>
+                Add
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Section>
+    </View>
+  );
+}
+
+function TrackedRow({ colors, name, onRemove }: any) {
+  return (
+    <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+      <View style={styles.rowBetween}>
+        <Text style={[styles.ticker, { color: colors.text }]}>
+          {name.ticker}
+          {name.replaces_ticker ? (
+            <Text style={{ color: colors.textSecondary, fontWeight: '500' }}>
+              {'  '}replaces {name.replaces_ticker}
+            </Text>
+          ) : null}
+        </Text>
+        <TouchableOpacity onPress={onRemove} hitSlop={10}>
+          <Ionicons name="trash-outline" size={17} color={colors.textTertiary} />
+        </TouchableOpacity>
+      </View>
+      {name.reasoning ? (
+        <Text style={[styles.small, { color: colors.textSecondary }]}>{name.reasoning}</Text>
+      ) : null}
+    </View>
+  );
+}
+
+function TimeRow({ colors, label, value, onSave }: {
+  colors: any; label: string; value: string; onSave: (v: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const commit = () => {
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(draft) && draft !== value) onSave(draft);
+    else setDraft(value);
+  };
+  return (
+    <View style={[styles.rowCard, styles.rowBetween,
+      { backgroundColor: colors.surface, borderColor: colors.border }]}>
+      <Text style={[styles.small, { color: colors.text, flex: 1 }]}>{label}</Text>
+      <TextInput
+        value={draft}
+        onChangeText={setDraft}
+        onBlur={commit}
+        onSubmitEditing={commit}
+        keyboardType="numbers-and-punctuation"
+        placeholder="HH:MM"
+        placeholderTextColor={colors.textTertiary}
+        style={[styles.input, styles.timeInput,
+          { color: colors.text, borderColor: colors.border }]}
+      />
+    </View>
+  );
+}
+
+function Stepper({ colors, label, onPress }: any) {
+  return (
+    <TouchableOpacity
+      onPress={onPress}
+      style={[styles.stepper, { borderColor: colors.border, backgroundColor: colors.background }]}
+    >
+      <Text style={{ color: colors.text, fontWeight: '700', fontSize: 15 }}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
+// ── Shared bits ─────────────────────────────────────────────────────────────
+
+function Section({ colors, title, children }: any) {
+  return (
+    <View style={{ gap: 8 }}>
+      <Text style={[styles.sectionTitle, { color: colors.textSecondary }]}>{title}</Text>
+      {children}
+    </View>
+  );
+}
+
+function ScoreBadge({ colors, score }: { colors: any; score: number }) {
+  return (
+    <View style={[styles.scoreBadge, { backgroundColor: scoreColor(score, colors) }]}>
+      <Text style={styles.scoreBadgeText}>{score}/10</Text>
+    </View>
+  );
+}
+
+function ThesisChip({ colors, status }: { colors: any; status: string }) {
+  const lower = status.toLowerCase();
+  const color = lower.includes('broken') || lower.includes('watch')
+    ? colors.warning
+    : lower.includes('proof') || lower.includes('pending')
+      ? colors.accent
+      : colors.success;
+  return (
+    <View style={[styles.thesisChip, { borderColor: color }]}>
+      <Text style={{ color, fontSize: 11, fontWeight: '700' }}>{status}</Text>
+    </View>
+  );
+}
+
+function Loading({ colors, text }: any) {
+  return (
+    <View style={styles.emptyWrap}>
+      <ActivityIndicator color={colors.accent} />
+      <Text style={[styles.emptyText, { color: colors.textSecondary }]}>{text}</Text>
+    </View>
+  );
+}
+
+function Empty({ colors, icon, text }: any) {
   return (
     <View style={styles.emptyWrap}>
       <Ionicons name={icon} size={32} color={colors.tabBarInactive} />
-      <Text style={[styles.emptyText, { color: colors.tabBarInactive }]}>{text}</Text>
+      <Text style={[styles.emptyText, { color: colors.textSecondary }]}>{text}</Text>
     </View>
   );
+}
+
+function scoreColor(score: number, colors: any): string {
+  if (score >= 9) return colors.error;
+  if (score >= 7) return colors.warning;
+  if (score >= 4) return colors.accent;
+  return colors.textTertiary;
+}
+
+function pctColor(pct: number, colors: any): string {
+  return pct >= 0 ? colors.success : colors.error;
+}
+
+function fmtPct(pct: number): string {
+  return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+}
+
+function formatDate(iso: string): string {
+  const d = new Date(`${iso}T12:00:00`);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function isTodayEt(iso: string): boolean {
+  const today = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+  return iso === today;
+}
+
+function fmtTime(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-US', {
+    timeZone: 'America/New_York', month: 'short', day: 'numeric',
+    hour: 'numeric', minute: '2-digit',
+  }) + ' ET';
 }
 
 const styles = StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth },
   title: { fontSize: 20, fontWeight: '700' },
+  segmented: { flexDirection: 'row', marginHorizontal: 16, marginTop: 12, borderRadius: 10, borderWidth: 1, padding: 3, gap: 3 },
+  segment: { flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: 8 },
   content: { padding: 16, gap: 14 },
-  summary: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 4 },
-  summaryRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  summaryTitle: { fontSize: 13, fontWeight: '700' },
-  summaryNote: { fontSize: 11, lineHeight: 15 },
-  banner: { flexDirection: 'row', gap: 8, alignItems: 'flex-start', borderRadius: 10, borderWidth: 1, padding: 10 },
-  bannerText: { flex: 1, fontSize: 12, fontWeight: '600', lineHeight: 16 },
+  card: { borderRadius: 12, borderWidth: 1, padding: 14, gap: 8 },
+  cardLabel: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
+  portfolioValue: { fontSize: 28, fontWeight: '800' },
+  goalTrack: { height: 6, borderRadius: 3, overflow: 'hidden' },
+  goalFill: { height: '100%', borderRadius: 3 },
   sectionTitle: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
-  blockedRow: { flexDirection: 'row', gap: 10, alignItems: 'baseline' },
-  blockedTicker: { fontSize: 13, fontWeight: '700', width: 56 },
-  blockedReason: { fontSize: 12 },
-  reviewBtn: { flexDirection: 'row', alignItems: 'center', gap: 8, borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10 },
-  reviewText: { flex: 1, fontSize: 13, fontWeight: '600' },
-  emptyWrap: { alignItems: 'center', paddingVertical: 40, gap: 10, paddingHorizontal: 24 },
+  rowCard: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 6 },
+  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  ticker: { fontSize: 15, fontWeight: '800' },
+  headline: { fontSize: 14, fontWeight: '600', lineHeight: 19 },
+  small: { fontSize: 12, lineHeight: 17 },
+  scoreBadge: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  scoreBadgeText: { color: '#fff', fontSize: 11, fontWeight: '800' },
+  thesisChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  upcomingRow: { flexDirection: 'row', gap: 12, alignItems: 'baseline', paddingVertical: 2 },
+  upcomingDate: { fontSize: 12, fontWeight: '700', width: 92 },
+  stateLabel: { fontSize: 11, fontWeight: '700' },
+  thresholdTrack: { flexDirection: 'row', gap: 4 },
+  thresholdCell: { flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: 6 },
+  stepper: { width: 34, height: 34, borderRadius: 8, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  input: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 9, fontSize: 14 },
+  timeInput: { width: 84, textAlign: 'center' },
+  kindChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 },
+  emptyWrap: { alignItems: 'center', paddingVertical: 36, gap: 10, paddingHorizontal: 24 },
   emptyText: { fontSize: 13, textAlign: 'center', lineHeight: 19 },
 });
