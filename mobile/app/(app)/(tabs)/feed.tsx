@@ -35,10 +35,14 @@ export default function HomeScreen() {
     },
   });
 
+  // Your Book card tap → the Briefing screen (ORB pager page), Daily view.
+  // The digest modal below stays only for digest_date deep links from old
+  // Market Digest pushes.
   const openBrief = useCallback(() => {
-    const today = new Date();
-    const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-    setDigestModalDate(iso);
+    router.push({
+      pathname: '/(app)/(tabs)/orb' as never,
+      params: { section: 'brief', briefing_section: 'daily' },
+    });
   }, []);
 
   useFocusEffect(

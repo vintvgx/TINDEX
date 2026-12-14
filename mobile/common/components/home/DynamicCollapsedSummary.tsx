@@ -5,9 +5,8 @@ import { useAlpacaBothAccounts } from '@/hooks/queries/strategy/useAlpacaAccount
 import { usePnlSummary } from '@/hooks/queries/strategy/usePnlSummary';
 import { useLivePositionsData } from '@/common/components/strategy/LivePositionsSection';
 import { useTrackedContracts } from '@/hooks/queries/track/useTrackedContracts';
-import { useLatestBrief } from '@/hooks/queries/digest/useMarketDigest';
+import { useBriefingDaily } from '@/hooks/queries/brief/useBriefingV2';
 import { useHeadlines } from './views/DynamicNewsView';
-import { isMuseBriefContent } from '@/common/types/marketDigest';
 import { accountAvailableFunds } from './views/DynamicAccountView';
 import type { DynamicViewKey, TickerInfo } from './DynamicCard';
 
@@ -90,39 +89,39 @@ function AccountStrip({ colors, step }: { colors: Colors; step: number }) {
   );
 }
 
-/** Up/down: the regime summary, then each watchlist play. */
+/** Up/down: portfolio value, then each attention item. */
 function BriefStrip({ colors, step }: { colors: Colors; step: number }) {
-  // The latest brief — today's, else the last published one (labelled).
-  const { digest, isToday, label } = useLatestBrief();
-  const title = isToday ? 'BRIEF' : label;
-  const content = digest?.content_json;
-  const brief = isMuseBriefContent(content) ? content : null;
-  const regime = brief?.market.regime;
-  const regimeColor = regime === 'risk-on' ? colors.success : regime === 'risk-off' ? colors.error : colors.warning;
-  const plays = brief?.watchlist ?? [];
-  const total = brief ? 1 + plays.length : 1;
+  // Your Book Daily — the latest published one (same query as the view).
+  const { data } = useBriefingDaily();
+  const payload = data?.payload;
+  const attention = payload?.attention ?? [];
+  const total = payload ? 1 + attention.length : 1;
   const i = pick(step, total);
-  if (!brief || i === 0) {
-    const top = plays[0];
+  if (!payload || i === 0) {
+    const value = payload?.portfolio?.value;
+    const dayPct = payload?.portfolio?.day_change_pct;
+    const top = attention[0];
     return (
       <Strip
-        title={title}
-        main={brief ? (regime ?? 'brief').toUpperCase() : '—'}
-        sub={top ? `Top: ${top.ticker} ${top.direction}` : null}
-        subColor={brief ? regimeColor : undefined}
+        title="YOUR BOOK"
+        main={value != null ? money(value) : 'Your Book'}
+        sub={dayPct != null
+          ? `${dayPct >= 0 ? '+' : ''}${dayPct.toFixed(1)}% today`
+          : top ? `${top.ticker}${top.score != null ? ` ${top.score}/10` : ''}` : null}
+        subColor={dayPct != null ? (dayPct >= 0 ? colors.success : colors.error) : undefined}
         colors={colors}
         pos={i}
         total={total}
       />
     );
   }
-  const p = plays[i - 1];
+  const item = attention[i - 1];
   return (
     <Strip
-      title={title}
-      main={`${p.ticker} ${p.direction}`}
-      sub={p.trigger != null ? `trigger $${p.trigger.toFixed(2)}${p.target != null ? ` → $${p.target.toFixed(2)}` : ''}` : `score ${p.score}`}
-      subColor={p.direction === 'CALL' ? colors.success : colors.error}
+      title="YOUR BOOK"
+      main={`${item.ticker}${item.score != null ? ` · ${item.score}/10` : ''}`}
+      sub={item.headline}
+      subColor={(item.score ?? 0) >= 9 ? colors.error : colors.warning}
       colors={colors}
       pos={i}
       total={total}

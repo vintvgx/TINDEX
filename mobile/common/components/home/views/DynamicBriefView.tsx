@@ -1,174 +1,74 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { View, Text, ScrollView, TouchableOpacity, Pressable, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useThemeColors } from '@/lib/useColorScheme';
-import { useLatestBrief } from '@/hooks/queries/digest/useMarketDigest';
-import { useMarketStream } from '@/hooks/useMarketStream';
-import { isMuseBriefContent, type MuseBriefContent, type MuseBriefTicker } from '@/common/types/marketDigest';
-import { setupLevels, topDrivers, triggerDistancePct } from '@/common/components/digest/SetupChart';
-import { PickDetailSheet } from '@/common/components/digest/PickDetailSheet';
+import { useBriefingDaily } from '@/hooks/queries/brief/useBriefingV2';
+import type { BriefingDailyPayload } from '@/common/types/briefing';
 
 type Colors = ReturnType<typeof useThemeColors>;
 
-/**
- * One play: ticker / direction / score / setup, live price vs the trigger,
- * the trigger → target and stop levels with reward:risk, and what's driving
- * the score.
- */
-function PickRow({ t, price, colors, onPress }: { t: MuseBriefTicker; price?: number; colors: Colors; onPress: () => void }) {
-  const dirColor = t.direction === 'CALL' ? colors.success : colors.error;
-  const { trigger, invalidation, target } = setupLevels(t);
-  const rr =
-    trigger != null && target != null && invalidation != null && trigger !== invalidation
-      ? Math.abs(target - trigger) / Math.abs(trigger - invalidation)
-      : null;
-  // Signed distance still to travel to the trigger, in the play's direction:
-  // positive = not there yet, ≤ 0 = through it.
-  const toTrigger = triggerDistancePct(t, price);
-  const through = toTrigger != null && toTrigger <= 0;
-  const near = toTrigger != null && !through && toTrigger <= 0.3;
-  const distColor = through ? dirColor : near ? colors.warning : colors.textTertiary;
-  const drivers = topDrivers(t);
+const fmtPct = (pct: number) => `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+const pctColor = (pct: number, colors: Colors) => (pct >= 0 ? colors.success : colors.error);
 
-  return (
-    <TouchableOpacity activeOpacity={0.7} onPress={onPress} style={[styles.row, { borderColor: colors.border }]}>
-      <View style={styles.line}>
-        <Text style={[styles.mono, { fontSize: 12, fontWeight: '800', color: colors.text }]}>{t.ticker}</Text>
-        <View style={[styles.badge, { backgroundColor: dirColor + '22', borderColor: dirColor + '55' }]}>
-          <Text style={[styles.mono, { fontSize: 9, fontWeight: '800', color: dirColor }]}>{t.direction}</Text>
-        </View>
-        <View style={[styles.badge, { backgroundColor: colors.warning + '1F', borderColor: colors.warning + '66' }]}>
-          <Text style={[styles.mono, { fontSize: 9, fontWeight: '800', color: colors.warning }]}>
-            {Number.isInteger(t.score) ? t.score : t.score.toFixed(1)}
-          </Text>
-        </View>
-        <Text style={[styles.mono, { flexShrink: 1, fontSize: 10.5, color: colors.textSecondary }]} numberOfLines={1}>
-          {t.setup}
-        </Text>
-        <View style={{ flex: 1 }} />
-        {price != null && (
-          <View style={{ alignItems: 'flex-end' }}>
-            <Text style={[styles.mono, { fontSize: 12, fontWeight: '700', color: colors.text }]}>{price.toFixed(2)}</Text>
-            {toTrigger != null && (
-              <Text style={[styles.mono, { fontSize: 9, color: distColor }]}>
-                {through ? 'THROUGH TRIGGER' : `${toTrigger.toFixed(2)}% to trig`}
-              </Text>
-            )}
-          </View>
-        )}
-      </View>
-
-      <View style={[styles.line, { marginTop: 8, gap: 12 }]}>
-        {trigger != null && (
-          <Text style={[styles.mono, styles.lvl, { color: colors.textSecondary }]}>
-            {trigger.toFixed(2)}
-            {target != null && <Text style={{ color: colors.textTertiary }}>{' → '}</Text>}
-            {target != null && <Text style={{ color: colors.success }}>{target.toFixed(2)}</Text>}
-          </Text>
-        )}
-        {invalidation != null && (
-          <Text style={[styles.mono, styles.lvl, { color: colors.textTertiary }]}>
-            stop <Text style={{ color: colors.error }}>{invalidation.toFixed(2)}</Text>
-          </Text>
-        )}
-        {rr != null && (
-          <Text style={[styles.mono, styles.lvl, { color: colors.textTertiary }]}>
-            <Text style={{ color: colors.text }}>{rr.toFixed(1)}R</Text>
-          </Text>
-        )}
-      </View>
-
-      {drivers && (
-        <Text style={[styles.mono, { fontSize: 9.5, color: colors.textTertiary, marginTop: 6 }]} numberOfLines={1}>
-          {drivers}
-        </Text>
-      )}
-    </TouchableOpacity>
-  );
+function scoreColor(score: number, colors: Colors): string {
+  if (score >= 9) return colors.error;
+  if (score >= 7) return colors.warning;
+  if (score >= 4) return colors.accent;
+  return colors.textTertiary;
 }
 
-/** Futures + VIX chips, then the next catalyst or two and any earnings blackout. */
-function MarketStrip({ brief, vix, colors }: { brief: MuseBriefContent; vix: number | null; colors: Colors }) {
-  const futures = Object.entries(brief.market.futures ?? {});
-  const vixVal = vix ?? brief.market.vix;
-  const events = (brief.events ?? []).slice(0, 2);
-  const impactColor = (i: string) => (i === 'high' ? colors.error : i === 'medium' ? colors.warning : colors.textTertiary);
-  const tone = (v: string) =>
-    v.trim().startsWith('-') ? colors.error : v.trim().startsWith('+') ? colors.success : colors.textSecondary;
+function formatDate(iso: string): string {
+  const d = new Date(`${iso}T12:00:00`);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+}
 
-  return (
-    <View style={{ marginTop: 14, gap: 10 }}>
-      {(futures.length > 0 || vixVal != null) && (
-        <View style={styles.chips}>
-          {futures.map(([k, v]) => (
-            <View key={k} style={[styles.chip, { backgroundColor: colors.surfaceSecondary }]}>
-              <Text style={[styles.mono, { fontSize: 9.5, color: colors.textTertiary }]}>{k.toUpperCase()}</Text>
-              <Text style={[styles.mono, { fontSize: 10, fontWeight: '700', color: tone(v) }]}>{v}</Text>
-            </View>
-          ))}
-          {vixVal != null && (
-            <View style={[styles.chip, { backgroundColor: colors.surfaceSecondary }]}>
-              <Text style={[styles.mono, { fontSize: 9.5, color: colors.textTertiary }]}>VIX</Text>
-              <Text style={[styles.mono, { fontSize: 10, fontWeight: '700', color: colors.text }]}>
-                {Number(vixVal).toFixed(1)}
-              </Text>
-            </View>
-          )}
-        </View>
-      )}
-      {events.map((e, i) => (
-        <View key={i} style={styles.line}>
-          <View style={[styles.dot, { backgroundColor: impactColor(e.impact) }]} />
-          <Text style={[styles.mono, { fontSize: 10, color: colors.textSecondary, width: 62 }]}>{e.time_et}</Text>
-          <Text style={{ flex: 1, fontSize: 11.5, color: colors.text }} numberOfLines={1}>{e.label}</Text>
-          {e.consensus ? (
-            <Text style={[styles.mono, { fontSize: 9.5, color: colors.textTertiary }]}>cons {e.consensus}</Text>
-          ) : null}
-        </View>
-      ))}
-      {brief.earnings_blackout.length > 0 && (
-        <Text style={[styles.mono, { fontSize: 9.5, color: colors.textTertiary }]} numberOfLines={1}>
-          EARNINGS BLACKOUT: <Text style={{ color: colors.error }}>{brief.earnings_blackout.join(' · ')}</Text>
-        </Text>
-      )}
-    </View>
-  );
+function isTodayEt(iso: string): boolean {
+  const today = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+  return iso === today;
+}
+
+/** Nearest dated thing ahead: a pending checkpoint or an upcoming date. */
+function nextDate(payload: BriefingDailyPayload): { date: string; label: string } | null {
+  const candidates = [
+    ...(payload.checkpoints ?? [])
+      .filter((c) => c.status === 'pending' && c.due)
+      .map((c) => ({ date: c.due, label: `${c.ticker} · ${c.label}` })),
+    ...(payload.upcoming ?? [])
+      .filter((u) => u.date)
+      .map((u) => ({ date: u.date!, label: u.ticker ? `${u.ticker} · ${u.label}` : u.label })),
+  ].sort((a, b) => a.date.localeCompare(b.date));
+  return candidates[0] ?? null;
 }
 
 /**
- * Dynamic card "brief" view: the latest Morning Brief at a glance — today's
- * once it lands, otherwise the last published one, labelled with its day
- * (never an empty "no brief yet" gap off-hours / weekends) — regime,
- * top 4 TINDEX plays + top 4 Muse picks as compact brief-style rows.
- * Tapping a play opens its Pick Detail Sheet; "Open full" or a tap on the
- * background around the cards opens the full brief modal.
+ * Dynamic card "Your Book" view (Briefing v2, 0.8.16): the holdings Daily
+ * at a glance — portfolio value + $100K progress, the top attention item,
+ * the next dated checkpoint, and the day's biggest holding movers.
+ * Replaces the retired options-plays brief. Tapping anywhere opens the
+ * full Your Book screen (ORB pager page); pre-first-Daily it says so
+ * plainly instead of showing stale picks.
  */
 export function DynamicBriefView({ onOpenBrief }: { onOpenBrief: () => void }) {
   const colors = useThemeColors();
-  const { digest, label, isLoading, isError, refetch } = useLatestBrief();
-  const content = digest?.content_json;
-  const brief = isMuseBriefContent(content) ? content : null;
-  // Live prices off the app-wide /ws/prices socket — no extra connections.
-  // Delta updates (delta_update: true) carry a partial schema without the pick
-  // arrays — guard everything so a partial brief renders what it has instead
-  // of crashing (2026-10-13: .slice of undefined on watchlist/muse_picks).
-  const watchlist = brief?.watchlist ?? [];
-  const musePicks = brief?.muse_picks ?? [];
-  const tickers = [...watchlist.slice(0, 4), ...musePicks.slice(0, 4)].map((t) => t.ticker);
-  const { livePrices, vix } = useMarketStream(tickers, { enabled: tickers.length > 0 });
-  // Tapping a pick opens its detail sheet; "Open full" and taps on the
-  // background around the cards still open the full brief.
-  const [selected, setSelected] = useState<MuseBriefTicker | null>(null);
-
-  const regimeColor =
-    brief?.market.regime === 'risk-on'
-      ? colors.success
-      : brief?.market.regime === 'risk-off'
-        ? colors.error
-        : colors.warning;
+  const daily = useBriefingDaily();
+  const payload = daily.data?.payload;
+  const portfolio = payload?.portfolio ?? {};
+  const goalPct = portfolio.goal_progress_pct
+    ?? (portfolio.value && portfolio.goal_target
+      ? (portfolio.value / portfolio.goal_target) * 100 : undefined);
+  const attention = payload?.attention ?? [];
+  const top = attention[0];
+  const next = payload ? nextDate(payload) : null;
+  const movers = [...(payload?.holdings ?? [])]
+    .filter((h) => h.day_change_pct != null)
+    .sort((a, b) => Math.abs(b.day_change_pct!) - Math.abs(a.day_change_pct!))
+    .slice(0, 3);
 
   return (
-    <>
     <ScrollView
       style={{ flex: 1 }}
       contentContainerStyle={{ flexGrow: 1 }}
@@ -176,89 +76,175 @@ export function DynamicBriefView({ onOpenBrief }: { onOpenBrief: () => void }) {
       nestedScrollEnabled
     >
       <Pressable onPress={onOpenBrief} style={{ flexGrow: 1, padding: 14, paddingBottom: 26 }}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Text style={[styles.mono, { fontSize: 10, letterSpacing: 2, color: colors.textTertiary }]}>
-          {label}
-        </Text>
-        <View style={{ flex: 1 }} />
-        <TouchableOpacity onPress={onOpenBrief} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <Text style={[styles.mono, { fontSize: 10, fontWeight: '700', color: colors.accent }]}>
-            OPEN FULL
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Text style={[styles.mono, { fontSize: 10, letterSpacing: 2, color: colors.textTertiary }]}>
+            YOUR BOOK
+            {daily.data
+              ? ` · ${isTodayEt(daily.data.date) ? formatDate(daily.data.date).toUpperCase() : `LATEST DAILY ${formatDate(daily.data.date).toUpperCase()}`}`
+              : ''}
           </Text>
-          <Ionicons name="chevron-forward" size={14} color={colors.accent} />
-        </TouchableOpacity>
-      </View>
-
-      {isLoading ? (
-        // Quiet placeholder bars (first load only — React Query keeps the
-        // brief cached after that), not a "Loading brief…" message.
-        <View style={{ marginTop: 14, gap: 10 }}>
-          {[0.5, 0.9, 0.75, 0.85].map((w, i) => (
-            <View key={i} style={{ height: 12, width: `${w * 100}%`, borderRadius: 4, backgroundColor: colors.surfaceSecondary }} />
-          ))}
+          <View style={{ flex: 1 }} />
+          <TouchableOpacity onPress={onOpenBrief} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Text style={[styles.mono, { fontSize: 10, fontWeight: '700', color: colors.accent }]}>
+              OPEN FULL
+            </Text>
+            <Ionicons name="chevron-forward" size={14} color={colors.accent} />
+          </TouchableOpacity>
         </View>
-      ) : !brief ? (
-        // Only when the list itself fails (or there's no brief on record at all).
-        <TouchableOpacity onPress={refetch} style={{ marginTop: 16 }}>
-          <Text style={{ color: colors.textTertiary, fontSize: 13, lineHeight: 19 }}>
-            {isError ? "Couldn't load the brief — tap to retry." : 'No brief on record yet.'}
-          </Text>
-        </TouchableOpacity>
-      ) : (
-        <>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 }}>
-            <View style={[styles.regimeDot, { backgroundColor: regimeColor }]} />
-            <Text style={[styles.mono, { fontSize: 13, fontWeight: '800', color: regimeColor }]}>
-              {(brief.market.regime ?? 'update').toUpperCase().replace('-', ' ')}
+
+        {daily.isLoading && !daily.data ? (
+          // Quiet placeholder bars (first load only), not a loading message.
+          <View style={{ marginTop: 14, gap: 10 }}>
+            {[0.5, 0.9, 0.75, 0.85].map((w, i) => (
+              <View key={i} style={{ height: 12, width: `${w * 100}%`, borderRadius: 4, backgroundColor: colors.surfaceSecondary }} />
+            ))}
+          </View>
+        ) : daily.error && !daily.data ? (
+          <TouchableOpacity onPress={() => daily.refetch()} style={{ marginTop: 16 }}>
+            <Text style={{ color: colors.textTertiary, fontSize: 13, lineHeight: 19 }}>
+              Couldn't load Your Book — tap to retry.
+            </Text>
+          </TouchableOpacity>
+        ) : !payload ? (
+          <View style={{ marginTop: 16, gap: 8 }}>
+            <Text style={{ color: colors.text, fontSize: 15, fontWeight: '700', lineHeight: 20 }}>
+              Your Book starts with tomorrow's Daily.
+            </Text>
+            <Text style={{ color: colors.textSecondary, fontSize: 12.5, lineHeight: 18 }}>
+              Holdings, Swap Watch, and thesis checkpoints — published weekday
+              mornings. News scoring 7+ on your names pushes the moment it lands.
             </Text>
           </View>
-          <Text style={{ fontSize: 12.5, color: colors.textSecondary, marginTop: 6, lineHeight: 17 }} numberOfLines={3}>
-            {brief.market.headline}
-          </Text>
-          <MarketStrip brief={brief} vix={vix} colors={colors} />
+        ) : (
+          <>
+            {portfolio.value != null && (
+              <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 10, marginTop: 12 }}>
+                <Text style={[styles.mono, { fontSize: 26, fontWeight: '800', color: colors.text }]}>
+                  ${portfolio.value.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                </Text>
+                {portfolio.day_change_pct != null && (
+                  <Text style={[styles.mono, { fontSize: 13, fontWeight: '700', color: pctColor(portfolio.day_change_pct, colors) }]}>
+                    {fmtPct(portfolio.day_change_pct)} today
+                  </Text>
+                )}
+              </View>
+            )}
+            {goalPct != null && (
+              <View style={{ marginTop: 10, gap: 5 }}>
+                <View style={[styles.goalTrack, { backgroundColor: colors.border }]}>
+                  <View style={[styles.goalFill, {
+                    backgroundColor: colors.accent,
+                    width: `${Math.max(0, Math.min(100, goalPct))}%`,
+                  }]} />
+                </View>
+                <Text style={[styles.mono, { fontSize: 9.5, color: colors.textTertiary }]}>
+                  {goalPct.toFixed(0)}% OF ${((portfolio.goal_target ?? 100000) / 1000).toFixed(0)}K BY END OF 2027
+                </Text>
+              </View>
+            )}
 
-          <Text style={[styles.mono, { fontSize: 10, letterSpacing: 1.5, color: colors.textTertiary, marginTop: 20, marginBottom: 4 }]}>
-            TOP TINDEX PLAYS
-          </Text>
-          {watchlist.slice(0, 4).map((t) => (
-            <PickRow key={t.ticker} t={t} price={livePrices[t.ticker]} colors={colors} onPress={() => setSelected(t)} />
-          ))}
-
-          {musePicks.length > 0 && (
-            <>
-              <Text style={[styles.mono, { fontSize: 10, letterSpacing: 1.5, color: colors.textTertiary, marginTop: 20, marginBottom: 4 }]}>
-                MUSE PICKS
+            <Text style={[styles.mono, styles.sectionLabel, { color: colors.textTertiary }]}>
+              NEEDS YOUR ATTENTION
+            </Text>
+            {top ? (
+              <View style={[styles.row, { borderColor: colors.border }]}>
+                <View style={styles.line}>
+                  <Text style={[styles.mono, { fontSize: 12, fontWeight: '800', color: colors.text }]}>
+                    {top.ticker}
+                  </Text>
+                  {top.kind === 'price_move' && (
+                    <View style={[styles.badge, { borderColor: colors.warning + '66', backgroundColor: colors.warning + '1F' }]}>
+                      <Text style={[styles.mono, { fontSize: 9, fontWeight: '800', color: colors.warning }]}>
+                        PRICE MOVE
+                      </Text>
+                    </View>
+                  )}
+                  {top.score != null && (
+                    <View style={[styles.badge, {
+                      borderColor: scoreColor(top.score, colors) + '66',
+                      backgroundColor: scoreColor(top.score, colors) + '1F',
+                    }]}>
+                      <Text style={[styles.mono, { fontSize: 9, fontWeight: '800', color: scoreColor(top.score, colors) }]}>
+                        {top.score}/10
+                      </Text>
+                    </View>
+                  )}
+                  {attention.length > 1 && (
+                    <Text style={[styles.mono, { fontSize: 9.5, color: colors.textTertiary }]}>
+                      +{attention.length - 1} more
+                    </Text>
+                  )}
+                </View>
+                <Text style={{ fontSize: 12.5, color: colors.text, marginTop: 5, lineHeight: 17 }} numberOfLines={2}>
+                  {top.headline}
+                </Text>
+              </View>
+            ) : (
+              <Text style={{ fontSize: 12.5, color: colors.textSecondary, marginTop: 2 }}>
+                Nothing needs your attention.
               </Text>
-              {musePicks.slice(0, 4).map((t) => (
-                <PickRow key={t.ticker} t={t} price={livePrices[t.ticker]} colors={colors} onPress={() => setSelected(t)} />
-              ))}
-            </>
-          )}
-        </>
-      )}
+            )}
+
+            {next && (
+              <>
+                <Text style={[styles.mono, styles.sectionLabel, { color: colors.textTertiary }]}>
+                  NEXT UP
+                </Text>
+                <View style={styles.line}>
+                  <Text style={[styles.mono, { fontSize: 10.5, fontWeight: '700', color: colors.accent }]}>
+                    {formatDate(next.date)}
+                  </Text>
+                  <Text style={{ flex: 1, fontSize: 12, color: colors.text }} numberOfLines={1}>
+                    {next.label}
+                  </Text>
+                </View>
+              </>
+            )}
+
+            {movers.length > 0 && (
+              <>
+                <Text style={[styles.mono, styles.sectionLabel, { color: colors.textTertiary }]}>
+                  BIGGEST MOVERS
+                </Text>
+                {movers.map((h) => (
+                  <View key={h.ticker} style={[styles.row, styles.line, { borderColor: colors.border }]}>
+                    <Text style={[styles.mono, { fontSize: 12, fontWeight: '800', color: colors.text }]}>
+                      {h.ticker}
+                    </Text>
+                    {h.price != null && (
+                      <Text style={[styles.mono, { fontSize: 11, color: colors.textSecondary }]}>
+                        ${h.price.toFixed(2)}
+                      </Text>
+                    )}
+                    <View style={{ flex: 1 }} />
+                    <Text style={[styles.mono, { fontSize: 12, fontWeight: '700', color: pctColor(h.day_change_pct!, colors) }]}>
+                      {fmtPct(h.day_change_pct!)}
+                    </Text>
+                  </View>
+                ))}
+              </>
+            )}
+          </>
+        )}
       </Pressable>
     </ScrollView>
-    <PickDetailSheet pick={selected} onClose={() => setSelected(null)} />
-    </>
   );
 }
 
 const styles = StyleSheet.create({
   mono: { fontFamily: 'Menlo' },
-  regimeDot: { width: 8, height: 8, borderRadius: 4 },
+  sectionLabel: { fontSize: 10, letterSpacing: 1.5, marginTop: 18, marginBottom: 6 },
   row: {
-    paddingVertical: 12,
+    paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   line: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  lvl: { fontSize: 10 },
-  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  chip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 },
-  dot: { width: 6, height: 6, borderRadius: 3 },
   badge: {
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 5,
     borderWidth: 1,
   },
+  goalTrack: { height: 5, borderRadius: 3, overflow: 'hidden' },
+  goalFill: { height: '100%', borderRadius: 3 },
 });
