@@ -369,3 +369,20 @@ def test_daily_publish_and_latest(env):
                        headers=HEADERS).status_code == 400
     assert client.post("/briefing/daily",
                        json={"payload": payload}).status_code == 401
+
+
+def test_push_data_carries_news_item_id(env):
+    """Exact-context tap: the push payload must name the ingested item so
+    the app can scroll to and highlight that exact card."""
+    client, store = env
+    client.put("/briefing/settings", json={
+        "quiet_hours_start": "22:00", "quiet_hours_end": "22:00"})
+    fake_notifier = MagicMock()
+    with patch.object(briefing_routes, "_notifier", fake_notifier):
+        resp = _ingest(client, score=8)
+    assert resp.status_code == 201
+    item_id = resp.get_json()["data"]["item"]["id"]
+    assert item_id
+    fake_notifier.notify_briefing_news.assert_called_once()
+    kwargs = fake_notifier.notify_briefing_news.call_args.kwargs
+    assert kwargs["data"]["news_item_id"] == item_id

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, ScrollView, SafeAreaView, TouchableOpacity, ActivityIndicator,
   StyleSheet, RefreshControl, TextInput, Linking, Alert,
@@ -36,19 +36,46 @@ const VIEWS: { key: BriefingView; label: string }[] = [
  */
 export default function BriefingScreen({ embedded = false }: Props) {
   const colors = useThemeColors();
-  const params = useLocalSearchParams<{ briefing_section?: string }>();
+  // Deep-link params arrive on the ORB route when embedded (the pager
+  // consumes `section`; these two are ours) or on the brief route when
+  // standalone. Consume exactly once, then strip them — otherwise they
+  // linger in route params and a later identical push (section=news again)
+  // wouldn't re-fire the effect, and refocusing the tab would re-apply a
+  // stale target.
+  const params = useLocalSearchParams<{
+    briefing_section?: string; briefing_item_id?: string;
+  }>();
   const [view, setView] = useState<BriefingView>('daily');
   const [refreshing, setRefreshing] = useState(false);
-
-  useEffect(() => {
-    const s = params.briefing_section;
-    if (s === 'daily' || s === 'news' || s === 'settings') setView(s);
-  }, [params.briefing_section]);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const scrollRef = useRef<ScrollView>(null);
 
   const daily = useBriefingDaily();
   const news = useBriefingNews();
   const settings = useBriefingSettings();
   const tracked = useTrackedNames();
+
+  useEffect(() => {
+    const section = params.briefing_section;
+    const itemId = params.briefing_item_id;
+    if (!section && !itemId) return;
+    if (section === 'daily' || section === 'news' || section === 'settings') {
+      setView(section);
+      if (section === 'daily') {
+        // Daily push lands on the Daily view top.
+        requestAnimationFrame(() =>
+          scrollRef.current?.scrollTo({ y: 0, animated: false }));
+      }
+    }
+    if (itemId) {
+      setView('news');
+      setHighlightId(itemId);
+      // The pushed item was just ingested; the cached feed may predate it.
+      news.refetch();
+    }
+    router.setParams({ briefing_section: undefined, briefing_item_id: undefined });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params.briefing_section, params.briefing_item_id]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -92,13 +119,17 @@ export default function BriefingScreen({ embedded = false }: Props) {
       </View>
 
       <ScrollView
+        ref={scrollRef}
         contentContainerStyle={styles.content}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.accent} />}
       >
         {view === 'daily' && (
           <DailyView colors={colors} daily={daily} tracked={tracked} />
         )}
-        {view === 'news' && <NewsView colors={colors} news={news} />}
+        {view === 'news' && (
+          <NewsView colors={colors} news={news} highlightId={highlightId}
+            scrollRef={scrollRef} onHighlightDone={() => setHighlightId(null)} />
+        )}
         {view === 'settings' && (
           <SettingsView colors={colors} settings={settings} tracked={tracked} />
         )}
@@ -111,6 +142,8 @@ export default function BriefingScreen({ embedded = false }: Props) {
 // ── Daily ───────────────────────────────────────────────────────────────────
 
 function DailyView({ colors, daily, tracked }: any) {
+  const [showAllHoldings, setShowAllHoldings] = useState(false);
+  const [showAllNotes, setShowAllNotes] = useState(false);
   const payload = daily.data?.payload;
   const swapFromTracked: BriefingSwapWatch[] = useMemo(() => {
     const rows = tracked.data ?? [];
@@ -201,20 +234,6 @@ function DailyView({ colors, daily, tracked }: any) {
             ) : null}
           </View>
 
-          {payload.payday?.is_payday && (
-            <Section colors={colors} title="Payday">
-              <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-                <Text style={[styles.small, { color: colors.text }]}>
-                  {(payload.payday.buys ?? []).length > 0
-                    ? `DCA buys today: ${payload.payday.buys!
-                        .map((b: any) => `${b.ticker} ${fmtMoney(b.amount)}`)
-                        .join(' · ')}`
-                    : 'Payday — no DCA buys listed.'}
-                </Text>
-              </View>
-            </Section>
-          )}
-
           {payload.attention.length > 0 && (
             <Section colors={colors} title="Needs your attention">
               {payload.attention.map((item: BriefingDailyItem, i: number) => (
@@ -226,7 +245,7 @@ function DailyView({ colors, daily, tracked }: any) {
           <Section colors={colors} title="Holdings">
             {payload.holdings.length === 0 ? (
               <Text style={[styles.small, { color: colors.textSecondary }]}>No holdings in this Daily.</Text>
-            ) : payload.holdings.map((h: any) => (
+            ) : (showAllHoldings ? payload.holdings : payload.holdings.slice(0, 5)).map((h: any) => (
               <View key={h.ticker} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
                 <View style={styles.rowBetween}>
                   <Text style={[styles.ticker, { color: colors.text }]}>
@@ -238,7 +257,7 @@ function DailyView({ colors, daily, tracked }: any) {
                     )}
                   </Text>
                   {h.day_change_pct != null && (
-                    <Text style={{ color: pctColor(h.day_change_pct, colors), fontWeight: '700' }}>
+                    <Text style={[styles.mono, { color: pctColor(h.day_change_pct, colors), fontWeight: '700' }]}>
                       {fmtPct(h.day_change_pct)}
                     </Text>
                   )}
@@ -256,28 +275,13 @@ function DailyView({ colors, daily, tracked }: any) {
                 ) : null}
               </View>
             ))}
+            {payload.holdings.length > 5 && (
+              <ShowAllToggle colors={colors} expanded={showAllHoldings}
+                total={payload.holdings.length} noun="holdings"
+                onPress={() => setShowAllHoldings(v => !v)} />
+            )}
           </Section>
         </>
-      )}
-
-      {payload?.checkpoints && payload.checkpoints.length > 0 && (
-        <Section colors={colors} title="Thesis checkpoints">
-          {payload.checkpoints.map((c: BriefingCheckpoint, i: number) => (
-            <View key={i} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-              <View style={styles.rowBetween}>
-                <Text style={[styles.ticker, { color: colors.text }]}>{c.ticker}</Text>
-                <CheckpointChip colors={colors} status={c.status} />
-              </View>
-              <Text style={[styles.headline, { color: colors.text }]}>{c.label}</Text>
-              <Text style={[styles.small, { color: colors.textTertiary }]}>
-                Due {formatDate(c.due)}
-              </Text>
-              {c.note ? (
-                <Text style={[styles.small, { color: colors.textSecondary }]}>{c.note}</Text>
-              ) : null}
-            </View>
-          ))}
-        </Section>
       )}
 
       {swapWatch.length > 0 && (
@@ -322,6 +326,26 @@ function DailyView({ colors, daily, tracked }: any) {
         </Section>
       )}
 
+      {payload?.checkpoints && payload.checkpoints.length > 0 && (
+        <Section colors={colors} title="Thesis checkpoints">
+          {payload.checkpoints.map((c: BriefingCheckpoint, i: number) => (
+            <View key={i} style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.ticker, { color: colors.text }]}>{c.ticker}</Text>
+                <CheckpointChip colors={colors} status={c.status} />
+              </View>
+              <Text style={[styles.headline, { color: colors.text }]}>{c.label}</Text>
+              <Text style={[styles.small, { color: colors.textTertiary }]}>
+                Due {formatDate(c.due)}
+              </Text>
+              {c.note ? (
+                <Text style={[styles.small, { color: colors.textSecondary }]}>{c.note}</Text>
+              ) : null}
+            </View>
+          ))}
+        </Section>
+      )}
+
       {payload && payload.upcoming.length > 0 && (
         <Section colors={colors} title="Coming up">
           {payload.upcoming.map((u: any, i: number) => (
@@ -339,11 +363,30 @@ function DailyView({ colors, daily, tracked }: any) {
 
       {payload && payload.notes.length > 0 && (
         <Section colors={colors} title="Notes">
-          {payload.notes.map((item: BriefingDailyItem, i: number) => (
-            <DailyItemRow key={i} colors={colors} item={item} />
-          ))}
+          {(showAllNotes ? payload.notes : payload.notes.slice(0, 4))
+            .map((item: BriefingDailyItem, i: number) => (
+              <DailyItemRow key={i} colors={colors} item={item} />
+            ))}
+          {payload.notes.length > 4 && (
+            <ShowAllToggle colors={colors} expanded={showAllNotes}
+              total={payload.notes.length} noun="notes"
+              onPress={() => setShowAllNotes(v => !v)} />
+          )}
         </Section>
       )}
+        {payload?.payday?.is_payday && (
+          <Section colors={colors} title="Payday">
+            <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <Text style={[styles.small, { color: colors.text }]}>
+                {(payload.payday.buys ?? []).length > 0
+                  ? `DCA buys today: ${payload.payday.buys!
+                      .map((b: any) => `${b.ticker} ${fmtMoney(b.amount)}`)
+                      .join(' · ')}`
+                  : 'Payday — no DCA buys listed.'}
+              </Text>
+            </View>
+          </Section>
+        )}
     </View>
   );
 }
@@ -375,7 +418,32 @@ function DailyItemRow({ colors, item }: { colors: any; item: BriefingDailyItem }
 
 // ── News ────────────────────────────────────────────────────────────────────
 
-function NewsView({ colors, news }: any) {
+function NewsView({ colors, news, highlightId, scrollRef, onHighlightDone }: any) {
+  // Exact-context landing: a news push carries the item id; scroll that
+  // card into view and highlight it briefly. If it isn't in the loaded
+  // feed (aged out / beyond the limit), degrade to the feed top.
+  const itemY = useRef<Record<string, number>>({});
+  const containerY = useRef(0);
+  const [layoutTick, setLayoutTick] = useState(0);
+  const items: BriefingNewsItem[] = news.data ?? [];
+
+  useEffect(() => {
+    if (!highlightId || items.length === 0) return;
+    const y = itemY.current[highlightId];
+    if (y == null) {
+      if (!news.isFetching) onHighlightDone?.();
+      return;
+    }
+    const t = setTimeout(() => {
+      scrollRef.current?.scrollTo({
+        y: Math.max(0, containerY.current + y - 12), animated: true,
+      });
+    }, 60);
+    const clear = setTimeout(() => onHighlightDone?.(), 3500);
+    return () => { clearTimeout(t); clearTimeout(clear); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightId, items.length, layoutTick]);
+
   if (news.isLoading && !news.data) {
     return <Loading colors={colors} text="Loading scored news…" />;
   }
@@ -383,9 +451,9 @@ function NewsView({ colors, news }: any) {
     return <Empty colors={colors} icon="cloud-offline-outline"
       text={`Couldn't load news: ${(news.error as Error).message}`} />;
   }
-  const items: BriefingNewsItem[] = news.data ?? [];
   return (
-    <View style={{ gap: 10 }}>
+    <View style={{ gap: 10 }}
+      onLayout={e => { containerY.current = e.nativeEvent.layout.y; }}>
       <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <Text style={[styles.small, { color: colors.textSecondary }]}>
           Pertinence 1–10, judged against your position and thesis.{'\n'}
@@ -404,7 +472,18 @@ function NewsView({ colors, news }: any) {
           key={item.id}
           disabled={!item.url}
           onPress={() => item.url && Linking.openURL(item.url)}
-          style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
+          onLayout={e => {
+            const y = e.nativeEvent.layout.y;
+            if (itemY.current[item.id] !== y) {
+              itemY.current[item.id] = y;
+              if (item.id === highlightId) setLayoutTick(n => n + 1);
+            }
+          }}
+          style={[styles.rowCard, {
+            backgroundColor: item.id === highlightId ? colors.accent + '1A' : colors.surface,
+            borderColor: item.id === highlightId ? colors.accent : colors.border,
+            borderWidth: item.id === highlightId ? 1.5 : 1,
+          }]}
         >
           <View style={styles.rowBetween}>
             <View style={styles.tickerRow}>
@@ -462,6 +541,9 @@ function SettingsView({ colors, settings, tracked }: any) {
 
   return (
     <View style={{ gap: 14 }}>
+      <Text style={[styles.small, { color: colors.textSecondary }]}>
+        Your Book settings — what pushes, when it's quiet, and which names are tracked.
+      </Text>
       <Section colors={colors} title="Notifications">
         <View style={[styles.rowCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <View style={styles.rowBetween}>
@@ -664,6 +746,18 @@ function Stepper({ colors, label, onPress }: any) {
 
 // ── Shared bits ─────────────────────────────────────────────────────────────
 
+function ShowAllToggle({ colors, expanded, total, noun, onPress }: any) {
+  return (
+    <TouchableOpacity onPress={onPress} hitSlop={8}
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 4 }}>
+      <Text style={[styles.mono, { fontSize: 11, fontWeight: '700', color: colors.accent }]}>
+        {expanded ? 'SHOW FEWER' : `SHOW ALL ${total} ${noun.toUpperCase()}`}
+      </Text>
+      <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={14} color={colors.accent} />
+    </TouchableOpacity>
+  );
+}
+
 function Section({ colors, title, children }: any) {
   return (
     <View style={{ gap: 8 }}>
@@ -805,6 +899,7 @@ function fmtTime(iso?: string | null): string {
 }
 
 const styles = StyleSheet.create({
+  mono: { fontFamily: 'Menlo' },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth },
   title: { fontSize: 20, fontWeight: '700' },
   segmented: { flexDirection: 'row', marginHorizontal: 16, marginTop: 12, borderRadius: 10, borderWidth: 1, padding: 3, gap: 3 },
@@ -812,22 +907,22 @@ const styles = StyleSheet.create({
   content: { padding: 16, gap: 14 },
   card: { borderRadius: 12, borderWidth: 1, padding: 14, gap: 8 },
   cardLabel: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
-  portfolioValue: { fontSize: 28, fontWeight: '800' },
+  portfolioValue: { fontSize: 28, fontWeight: '800', fontFamily: 'Menlo' },
   goalTrack: { height: 6, borderRadius: 3, overflow: 'hidden' },
   goalFill: { height: '100%', borderRadius: 3 },
   sectionTitle: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
   rowCard: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 6 },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-  ticker: { fontSize: 15, fontWeight: '800' },
+  ticker: { fontSize: 15, fontWeight: '800', fontFamily: 'Menlo' },
   headline: { fontSize: 14, fontWeight: '600', lineHeight: 19 },
   small: { fontSize: 12, lineHeight: 17 },
   scoreBadge: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
-  scoreBadgeText: { color: '#fff', fontSize: 11, fontWeight: '800' },
+  scoreBadgeText: { color: '#fff', fontSize: 11, fontWeight: '800', fontFamily: 'Menlo' },
   thesisChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   tickerRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   priceMoveChip: { flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   upcomingRow: { flexDirection: 'row', gap: 12, alignItems: 'baseline', paddingVertical: 2 },
-  upcomingDate: { fontSize: 12, fontWeight: '700', width: 92 },
+  upcomingDate: { fontSize: 12, fontWeight: '700', width: 92, fontFamily: 'Menlo' },
   stateLabel: { fontSize: 11, fontWeight: '700' },
   thresholdTrack: { flexDirection: 'row', gap: 4 },
   thresholdCell: { flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: 6 },
