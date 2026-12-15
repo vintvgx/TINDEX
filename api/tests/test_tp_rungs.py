@@ -152,10 +152,14 @@ def test_push_ladder_projects_stock_prices_from_delta():
     from services.strategy.orb_engine import ORBEngine
     em = _em()
     em.apply_overrides(tp_rungs=[{"premium": 1.57, "qty": 1}])
-    eng = SimpleNamespace(_overlay_delta=0.42, _last_underlying_price=768.32)
-    ladder = ORBEngine._ladder_with_stock(eng, em, 1.20)
+    # Display delta is passed explicitly (estimates are never cached);
+    # the cached value is real greeks only.
+    eng = SimpleNamespace(_overlay_delta=0.42, _overlay_delta_source="snapshot",
+                          _last_underlying_price=768.32)
+    ladder = ORBEngine._ladder_with_stock(eng, em, 1.20, display_delta=0.42)
     assert [x["stock_price"] for x in ladder] == [768.56, 769.2, 769.99]   # §5 worked example
     eng._overlay_delta = None
+    eng._overlay_delta_source = None
     assert all(x["stock_price"] is None for x in ORBEngine._ladder_with_stock(eng, em, 1.20))   # never guessed
 
 

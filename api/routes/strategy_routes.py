@@ -15,7 +15,10 @@ from flask import Blueprint, jsonify, request
 from services.strategy.trade_logger import TradeLogger, enrich_open_trades_with_live_pnl
 from services.strategy.profiles import PROFILES, describe_profile, grace_fields_for_minutes
 from services.strategy.scheduler import reschedule_jobs, schedule_eod_close
-from services.strategy.orb_engine import ORBEngine, STRATEGY_DEFAULTS
+from services.strategy.orb_engine import (
+    ORBEngine, STRATEGY_DEFAULTS, OVERLAY_DELTA_REAL_SOURCES,
+    overlay_delta_conversion_eligible,
+)
 from services.strategy.contract_selector import select_contract, _parse_occ_strike
 from services.utils.market_hours import is_market_hours
 
@@ -48,6 +51,30 @@ get_trade_event_hub().subscribe(_clear_positions_on_trade_event)
 # write only matters for a later restart. ONE worker so edits persist in
 # the order they were made — an older edit can never land after a newer one.
 _EXIT_PERSIST_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="exit-persist")
+
+
+def _conversion_info(raw_delta, raw_source):
+    """Conversion-time delta evidence sent by the client, sanitized.
+
+    Display delta may be estimated; conversion delta is real-only
+    (2026-12-14 review). The client captures the delta/source at the
+    moment it converts a stock price into a premium and sends that
+    evidence with the save, so provenance is conversion-time truth —
+    never whatever greeks happen to be cached when Save is pressed.
+    An explicitly estimated conversion is rejected; missing/unknown
+    evidence returns None and must not be upgraded to VERIFIED later.
+    """
+    if raw_source == "estimated":
+        raise ValueError("delta estimated — conversion needs real greeks")
+    if raw_source not in OVERLAY_DELTA_REAL_SOURCES:
+        return None
+    try:
+        delta = float(raw_delta)
+    except (TypeError, ValueError):
+        return None
+    if delta == 0 or delta != delta or delta in (float("inf"), float("-inf")):
+        return None
+    return {"delta": delta, "delta_source": raw_source}
 
 
 @strategy_bp.after_request
@@ -961,7 +988,12 @@ def update_strategy_exits(strategy_id: str):
     Body: { hard_stop?, tp1?, tp2?, sl_qty?, tp1_qty?, tp2_qty?, sl_grace_minutes?,
             runner_mode?, cascade_enabled?, sl_enabled?, tp_enabled?, sl_floor_enabled?,
             sl_outer_floor?, be_grace_seconds?, cancel_be_grace?, tp_rungs?,
-            sl_stock_price? }
+            sl_stock_price?, tp1_conversion_delta?, tp1_conversion_delta_source?,
+            tp2_conversion_delta?, tp2_conversion_delta_source? }
+    tp_rungs entries may carry conversion_delta/conversion_delta_source:
+    the real delta captured when the client converted that line's stock
+    price into its premium. It is provenance evidence only — stripped
+    before the rung is stored — and estimated conversion is rejected.
     — all optional, only provided fields are changed. sl_stock_price is the
     chart's stop by stock price (number sets/moves it, null clears it);
     tp_rungs with tp_enabled=true turns take profit on in the same call. sl_qty/tp1_qty/tp2_qty
@@ -1033,6 +1065,30 @@ def update_strategy_exits(strategy_id: str):
     # it, null clears it. Validated in apply_overrides.
     if "sl_stock_price" in data:
         kwargs["sl_stock_price"] = data["sl_stock_price"]
+    # Conversion-time provenance (2026-12-14 review): capture the delta
+    # evidence the client recorded WHEN it converted, before applying.
+    # Never read the engine's current delta cache for this — real greeks
+    # landing between conversion and Save must not retroactively upgrade
+    # an estimate-derived (or direct-premium) edit to VERIFIED.
+    try:
+        _engine_conversion = {
+            field: _conversion_info(data.get(f"{field}_conversion_delta"),
+                                    data.get(f"{field}_conversion_delta_source"))
+            for field in ("tp1", "tp2")
+        }
+        _rung_conversion_by_id: dict = {}
+        _rung_conversion_queue: list = []
+        for _raw_rung in data.get("tp_rungs") or []:
+            if not isinstance(_raw_rung, dict):
+                continue
+            _info = _conversion_info(_raw_rung.get("conversion_delta"),
+                                     _raw_rung.get("conversion_delta_source"))
+            if _raw_rung.get("id"):
+                _rung_conversion_by_id[str(_raw_rung["id"])] = _info
+            else:
+                _rung_conversion_queue.append(_info)
+    except ValueError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
     # v2 override trail: snapshot the pre-edit levels (apply_overrides
     # returns only new values, so old values must be captured first).
     # getattr: v2 logging must never break the edit itself — a fake or
@@ -1058,6 +1114,14 @@ def update_strategy_exits(strategy_id: str):
         except ValueError as e:
             return jsonify({"status": "error", "message": str(e)}), 400
         _rung_state_now = em.rungs_state() if "tp_rungs" in changed else None
+        # New rungs sent without an id get one from set_tp_rungs; their
+        # conversion evidence was queued in submission order, so assign it
+        # to the newly-created rungs in that same order.
+        for _rung in changed.get("tp_rungs") or []:
+            _rid = _rung.get("id")
+            if (_rid and _rid not in _rungs_old and not _rung.get("hit")
+                    and _rid not in _rung_conversion_by_id and _rung_conversion_queue):
+                _rung_conversion_by_id[_rid] = _rung_conversion_queue.pop(0)
 
     if not changed:
         return jsonify({"status": "noop", "message": "No fields provided"}), 400
@@ -1122,18 +1186,6 @@ def update_strategy_exits(strategy_id: str):
     # would be affected, so this logs rather than fails the request.
     # Queued (B1): the response no longer waits on Supabase — everything the
     # write needs is captured now, at request time.
-    # Effective display delta (fresh real greeks, else the labelled
-    # estimate) so rung-event provenance records what actually placed
-    # the lines — "estimated" never reads as VERIFIED below.
-    _eff_delta = getattr(engine, "_overlay_delta_for_display", None)
-    if callable(_eff_delta):
-        _d, _ds, _da = _eff_delta(getattr(engine, "_current_option_price", None))
-        _delta_info = {"delta": _d, "delta_source": _ds}
-    else:
-        _delta_info = {
-            "delta": getattr(engine, "_overlay_delta", None),
-            "delta_source": getattr(engine, "_overlay_delta_source", None),
-        }
     if engine.active_trade_id:
         trade_id = engine.active_trade_id
         persist_kwargs = dict(
@@ -1172,7 +1224,8 @@ def update_strategy_exits(strategy_id: str):
             # its source, with the delta the conversion used.
             if "tp_rungs" in changed:
                 try:
-                    _log_rung_events(trade_id, _rungs_old, changed["tp_rungs"], _delta_info)
+                    _log_rung_events(trade_id, _rungs_old, changed["tp_rungs"],
+                                     _rung_conversion_by_id)
                 except Exception:
                     pass
             # Trade Logging v2 override trail (best-effort, same queue).
@@ -1185,10 +1238,19 @@ def update_strategy_exits(strategy_id: str):
                     # resubmitted unchanged value logs a phantom override.
                     _old_r = round(_old, 4) if isinstance(_old, float) else _old
                     if _field in changed and changed[_field] != _old_r:
-                        logger_svc.log_v2_override(trade_id, {
+                        _override = {
                             "field": _field, "old": _old_r, "new": changed[_field],
                             "who": "user", "when": _when, "via": "app (PATCH exits)",
-                        })
+                        }
+                        _conv = _engine_conversion.get(_field)
+                        if _conv:
+                            _override["evidence"] = {
+                                "delta": _conv["delta"],
+                                "delta_source": _conv["delta_source"],
+                                "provenance": "VERIFIED",
+                                "note": "conversion-time delta (real greeks)",
+                            }
+                        logger_svc.log_v2_override(trade_id, _override)
             except Exception:
                 pass  # v2 trail must never fail an already-applied edit
 
@@ -1206,20 +1268,26 @@ def update_strategy_exits(strategy_id: str):
     # The ladder with live stock prices + the delta behind them, so the app
     # can redraw from this response without waiting for the next tick.
     try:
-        # Same effective delta the WS push carries (estimate included,
-        # labelled) so the redraw from this response matches the chart.
+        # Same effective DISPLAY delta the WS push carries (estimate
+        # included, labelled) so the redraw from this response matches
+        # the chart — plus the conversion-eligibility rule, so an
+        # estimated delta in this response can never be mistaken for
+        # conversion-grade greeks (2026-12-14 review).
         _eff = getattr(engine, "_overlay_delta_for_display", None)
         if callable(_eff):
             _d, _ds, _da = _eff(engine._current_option_price)
-            exit_state["delta"], exit_state["delta_source"] = _d, _ds
-            exit_state["delta_age_s"] = _da
         else:
-            exit_state["delta"] = getattr(engine, "_overlay_delta", None)
-            exit_state["delta_source"] = getattr(engine, "_overlay_delta_source", None)
+            _ds = getattr(engine, "_overlay_delta_source", None)
+            _d = getattr(engine, "_overlay_delta", None) if _ds in OVERLAY_DELTA_REAL_SOURCES else None
+            if _d is None:
+                _ds = None
             _at = getattr(engine, "_overlay_delta_at", 0.0)
-            exit_state["delta_age_s"] = (round(time.monotonic() - _at, 1)
-                                         if exit_state["delta"] is not None and _at else None)
-        exit_state["tp_ladder"] = engine._ladder_with_stock(em, engine._current_option_price)
+            _da = (round(time.monotonic() - _at, 1) if _d is not None and _at else None)
+        exit_state["delta"], exit_state["delta_source"] = _d, _ds
+        exit_state["delta_age_s"] = _da
+        exit_state["delta_conversion_eligible"] = overlay_delta_conversion_eligible(_ds, _da)
+        exit_state["tp_ladder"] = engine._ladder_with_stock(
+            em, engine._current_option_price, display_delta=_d)
     except Exception:
         pass
     return jsonify({
@@ -1229,19 +1297,27 @@ def update_strategy_exits(strategy_id: str):
     })
 
 
-def _log_rung_events(trade_id: str, old: dict, new_list: list, delta_info: dict) -> None:
+def _log_rung_events(trade_id: str, old: dict, new_list: list,
+                     conversion_by_id: dict | None = None) -> None:
     """Diff the TP-line ladder before/after an edit into trade-log v2
-    events: TP_LINE_SET / TP_LINE_MOVED / TP_LINE_DELETED. Provenance is
-    VERIFIED when the stock↔premium conversion used snapshot Greeks, else
-    ENGINE (the premium itself is always what executes)."""
+    events: TP_LINE_SET / TP_LINE_MOVED / TP_LINE_DELETED.
+
+    Provenance comes from each rung's CONVERSION-TIME delta evidence
+    (sent by the client with the save), never from the engine's delta
+    cache at save time: real greeks landing between conversion and Save
+    must not retroactively upgrade the record (2026-12-14 review).
+    VERIFIED only when that evidence is real greeks; a direct-premium
+    edit, a stock-only line, a deletion, or missing evidence is ENGINE
+    with no delta claimed."""
     from services.strategy.trade_logger import utcnow_iso
     when = utcnow_iso()
     new = {r["id"]: r for r in new_list if not r.get("hit")}
-    # Entry-seeded delta is the selected contract's own snapshot Greeks too.
-    src = delta_info.get("delta_source") or ""
-    prov = "VERIFIED" if src.startswith("snapshot") or src == "entry" else "ENGINE"
+    conversion_by_id = conversion_by_id or {}
 
     def _ev(code, cur, prev):
+        info = conversion_by_id.get((cur or {}).get("id")) if cur else None
+        src = (info or {}).get("delta_source")
+        prov = "VERIFIED" if src in OVERLAY_DELTA_REAL_SOURCES else "ENGINE"
         return {
             "t": when, "code": code, "p": prov,
             "premium": (cur or prev or {}).get("premium"),
@@ -1251,8 +1327,8 @@ def _log_rung_events(trade_id: str, old: dict, new_list: list, delta_info: dict)
                 "source": (cur or prev or {}).get("source"),
                 "old": {k: (prev or {}).get(k) for k in ("premium", "stock_price", "qty")} if prev else None,
                 "new": {k: (cur or {}).get(k) for k in ("premium", "stock_price", "qty")} if cur else None,
-                "delta": delta_info.get("delta"),
-                "delta_source": delta_info.get("delta_source"),
+                "delta": (info or {}).get("delta"),
+                "delta_source": src,
                 "note": "chart / Edit-card TP line",
             },
         }

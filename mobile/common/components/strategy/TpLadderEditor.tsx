@@ -19,6 +19,17 @@ interface Row {
   pct: string;
   qty: number;
   source: 'chart-long-press' | 'edit-card';
+  /** Conversion-time delta evidence, set ONLY when the premium was
+   *  converted from the stock field with real greeks. Cleared by any
+   *  direct premium/% edit. Travels with the row to Save so provenance
+   *  is what converted it, not whatever greeks are live at save time. */
+  conversionDelta: number | null;
+  conversionDeltaSource: string | null;
+}
+
+interface ConversionEvidence {
+  delta: number;
+  source: string;
 }
 
 export interface LadderEditState {
@@ -30,6 +41,10 @@ export interface LadderEditState {
    *  ladder exists), or undefined when untouched. */
   tp1?: number;
   tp2?: number;
+  /** Conversion-time evidence for tp1/tp2 when the premium came from the
+   *  stock field via real greeks; undefined for direct premium edits. */
+  tp1Conversion?: ConversionEvidence;
+  tp2Conversion?: ConversionEvidence;
 }
 
 const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
@@ -49,8 +64,12 @@ export function TpLadderEditor({
   visible: boolean;
   onChange: (s: LadderEditState) => void;
 }) {
+  // usableDelta is the conversion gate: estimated delta yields no quote,
+  // so stock fields can't convert into saved premiums while greeks are
+  // absent. Direct premium/% editing and stock-only rows still work.
   const ud = usableDelta(delta);
-  const quote = ud.delta != null && isNum(stock) && isNum(mid) ? { stock: stock!, premium: mid!, delta: ud.delta } : null;
+  const quote = ud.delta != null && isNum(stock) && isNum(mid)
+    ? { stock: stock!, premium: mid!, delta: ud.delta, deltaSource: delta.source ?? null } : null;
   const engine = ladder.filter(r => r.source === 'engine');
   const hitUser = ladder.filter(r => r.source !== 'engine' && r.hit);
 
@@ -60,36 +79,55 @@ export function TpLadderEditor({
       id: r.key, premium: f2(r.premium),
       // A stock-only line (no premium) shows its own stock price — never a
       // conversion of a null premium (which would render as blank / NaN).
-      stock: f2(r.premium != null && quote ? stockAt(quote, r.premium) : r.stock_price),
+      // A premium line with no conversion quote (estimated/missing delta)
+      // shows NO stock price: the ladder's stock_price for it is a display
+      // projection off the estimate, and seeding the field with it would
+      // save an estimate-derived stock label on an unrelated edit.
+      stock: r.premium != null
+        ? (quote ? f2(stockAt(quote, r.premium)) : '')
+        : f2(r.stock_price),
       pct: r.premium != null && entry ? String(Math.round(pctVsEntry(r.premium, entry))) : '',
       qty: r.qty, source: r.source === 'chart-long-press' ? 'chart-long-press' : 'edit-card',
+      conversionDelta: null, conversionDeltaSource: null,
     }));
   const [rows, setRows] = useState<Row[]>(fromLadder);
   // Engine TP1 / TP2 edits: the three inputs' text, absent = unchanged.
-  const [engRows, setEngRows] = useState<Record<string, { premium: string; stock: string; pct: string }>>({});
+  const [engRows, setEngRows] = useState<Record<string, {
+    premium: string; stock: string; pct: string;
+    conversionDelta: number | null; conversionDeltaSource: string | null;
+  }>>({});
   const engEdit: Record<string, string> = Object.fromEntries(Object.entries(engRows).map(([k, v]) => [k, v.premium]));
   const engFields = (r: LadderRung) => engRows[r.key] ?? {
     premium: f2(r.premium), stock: quote && r.premium != null ? f2(stockAt(quote, r.premium)) : '',
     pct: entry && r.premium != null ? String(Math.round(pctVsEntry(r.premium, entry))) : '',
+    conversionDelta: null, conversionDeltaSource: null,
   };
-  const setEng = (r: LadderRung, patch: Partial<{ premium: string; stock: string; pct: string }>) =>
+  const setEng = (r: LadderRung, patch: Partial<{
+    premium: string; stock: string; pct: string;
+    conversionDelta: number | null; conversionDeltaSource: string | null;
+  }>) =>
     setEngRows(e => ({ ...e, [r.key]: { ...engFields(r), ...patch } }));
   const engPremium = (r: LadderRung, t: string) => {
     const p = parseFloat(t);
-    setEng(r, { premium: t, stock: quote && isNum(p) ? f2(stockAt(quote, p)) : engFields(r).stock,
-                pct: isNum(p) && entry ? String(Math.round(pctVsEntry(p, entry))) : engFields(r).pct });
+    // Direct premium edit: no conversion happened, so no conversion
+    // evidence — and no stale stock label when conversion is unavailable.
+    setEng(r, { premium: t, stock: quote && isNum(p) ? f2(stockAt(quote, p)) : '',
+                pct: isNum(p) && entry ? String(Math.round(pctVsEntry(p, entry))) : engFields(r).pct,
+                conversionDelta: null, conversionDeltaSource: null });
   };
   const engStock = (r: LadderRung, t: string) => {
     const sv = parseFloat(t);
     if (!quote || !isNum(sv)) { setEng(r, { stock: t }); return; }
     const p = premiumAt(quote, sv);
-    setEng(r, { stock: t, premium: f2(p), pct: entry ? String(Math.round(pctVsEntry(p, entry))) : '' });
+    setEng(r, { stock: t, premium: f2(p), pct: entry ? String(Math.round(pctVsEntry(p, entry))) : '',
+                conversionDelta: quote.delta, conversionDeltaSource: quote.deltaSource });
   };
   const engPct = (r: LadderRung, t: string) => {
     const pc = parseFloat(t);
-    if (!isNum(pc) || !entry) { setEng(r, { pct: t }); return; }
+    if (!isNum(pc) || !entry) { setEng(r, { pct: t, conversionDelta: null, conversionDeltaSource: null }); return; }
     const p = premiumFromPct(pc, entry);
-    setEng(r, { pct: t, premium: f2(p), stock: quote ? f2(stockAt(quote, p)) : engFields(r).stock });
+    setEng(r, { pct: t, premium: f2(p), stock: quote ? f2(stockAt(quote, p)) : '',
+                conversionDelta: null, conversionDeltaSource: null });
   };
   const baseline = useRef('');
   const wasVisible = useRef(false);
@@ -107,27 +145,40 @@ export function TpLadderEditor({
   const set = (i: number, patch: Partial<Row>) => setRows(rs => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)));
   const onPremium = (i: number, t: string) => {
     const p = parseFloat(t);
+    // Direct premium edit (always available, estimated delta or not):
+    // clears conversion evidence and any stale stock label.
     set(i, { premium: t,
       pct: isNum(p) && entry ? String(Math.round(pctVsEntry(p, entry))) : rows[i].pct,
-      stock: isNum(p) && quote ? f2(stockAt(quote, p)) : rows[i].stock });
+      stock: isNum(p) && quote ? f2(stockAt(quote, p)) : '',
+      conversionDelta: null, conversionDeltaSource: null });
   };
   const onStock = (i: number, t: string) => {
     const s = parseFloat(t);
-    if (!quote || !isNum(s)) { set(i, { stock: t }); return; }
+    if (!quote) {
+      // No conversion-grade delta (estimated/missing/stale): editing the
+      // stock field makes this a STOCK-ONLY line — the stock price is the
+      // trigger, no premium is derived from an estimate.
+      set(i, { stock: t, premium: '', pct: '', conversionDelta: null, conversionDeltaSource: null });
+      return;
+    }
+    if (!isNum(s)) { set(i, { stock: t }); return; }
     const p = premiumAt(quote, s);
-    set(i, { stock: t, premium: f2(p), pct: entry ? String(Math.round(pctVsEntry(p, entry))) : '' });
+    set(i, { stock: t, premium: f2(p), pct: entry ? String(Math.round(pctVsEntry(p, entry))) : '',
+             conversionDelta: quote.delta, conversionDeltaSource: quote.deltaSource });
   };
   const onPct = (i: number, t: string) => {
     const pc = parseFloat(t);
-    if (!isNum(pc) || !entry) { set(i, { pct: t }); return; }
+    if (!isNum(pc) || !entry) { set(i, { pct: t, conversionDelta: null, conversionDeltaSource: null }); return; }
     const p = premiumFromPct(pc, entry);
-    set(i, { pct: t, premium: f2(p), stock: quote ? f2(stockAt(quote, p)) : rows[i].stock });
+    set(i, { pct: t, premium: f2(p), stock: quote ? f2(stockAt(quote, p)) : '',
+             conversionDelta: null, conversionDeltaSource: null });
   };
   const addRow = () => {
     const top = Math.max(entry, ...ladder.map(r => r.premium ?? 0), ...rows.map(r => parseFloat(r.premium) || 0));
     const p = round2(top * 1.15);
     setRows(rs => [...rs, { id: null, premium: f2(p), stock: quote ? f2(stockAt(quote, p)) : '',
-      pct: entry ? String(Math.round(pctVsEntry(p, entry))) : '', qty: 1, source: 'edit-card' }]);
+      pct: entry ? String(Math.round(pctVsEntry(p, entry))) : '', qty: 1, source: 'edit-card',
+      conversionDelta: null, conversionDeltaSource: null }]);
   };
 
   // ── The qty check (§4.6) + validation (§9) ─────────────────────────────
@@ -186,10 +237,16 @@ export function TpLadderEditor({
         premium: isNum(parseFloat(r.premium)) ? round2(parseFloat(r.premium)) : null,
         qty: r.qty,
         stock_price: isNum(parseFloat(r.stock)) ? round2(parseFloat(r.stock)) : null, source: r.source,
+        conversion_delta: r.conversionDelta,
+        conversion_delta_source: r.conversionDeltaSource,
       })),
       problem,
       tp1: isNum(tp1New) ? round2(tp1New) : undefined,
       tp2: isNum(tp2New) ? round2(tp2New) : undefined,
+      tp1Conversion: engRows.tp1?.conversionDelta != null && engRows.tp1?.conversionDeltaSource
+        ? { delta: engRows.tp1.conversionDelta, source: engRows.tp1.conversionDeltaSource } : undefined,
+      tp2Conversion: engRows.tp2?.conversionDelta != null && engRows.tp2?.conversionDeltaSource
+        ? { delta: engRows.tp2.conversionDelta, source: engRows.tp2.conversionDeltaSource } : undefined,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rows, qtyOk, engRows]);
@@ -310,7 +367,7 @@ export function TpLadderEditor({
           {[...parts, `${Math.max(0, runner)} runner`].join(' + ')} = {qtyRemaining} {qtyOk ? '✓' : '✗'}
         </Text>
         <Text style={[st.num, { color: quote ? colors.textTertiary : colors.warning, fontSize: 11.5 }]}>
-          {quote ? deltaLabel(delta) : `${ud.reason ?? 'no live quote'} — showing premium only`}
+          {quote ? deltaLabel(delta) : `${ud.reason ?? 'no live quote'} — premium / stock-only only`}
         </Text>
       </View>
       {state.problem ? <Text style={{ color: colors.error, fontSize: 12, fontWeight: '600' }}>{state.problem}</Text> : null}

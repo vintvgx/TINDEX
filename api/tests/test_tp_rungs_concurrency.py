@@ -45,7 +45,7 @@ def setup(monkeypatch):
     engine = types.SimpleNamespace(
         exit_manager=em, active_trade_id="t1", _tick_lock=threading.Lock(),
         _current_option_price=1.20, _overlay_delta=None, _overlay_delta_source=None, _overlay_delta_at=0.0,
-        _ladder_with_stock=lambda e, mid: e.ladder(),
+        _ladder_with_stock=lambda e, mid, display_delta=None: e.ladder(),
         debug=types.SimpleNamespace(emit=lambda *a, **k: None))
     monkeypatch.setattr(sr, "_resolve_any_engine", lambda sid: engine)
     writes, release = [], threading.Event()

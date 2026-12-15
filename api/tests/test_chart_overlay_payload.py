@@ -297,6 +297,11 @@ def test_payload_estimates_delta_when_no_greeks():
     assert p["delta"] is not None and p["delta"] < 0          # PUT sign
     assert p["delta_source"] == "estimated"
     assert p["delta_age_s"] == 0.0
+    # Display-only: estimated delta may draw lines, never convert.
+    assert p["delta_conversion_eligible"] is False
+    # The estimate is per-call — the real-greeks cache stays empty, so a
+    # concurrent refresh can never label it as snapshot greeks.
+    assert eng._overlay_delta is None and eng._overlay_delta_source is None
     # Premium rungs project to stock prices off the estimate.
     assert any(r.get("stock_price") is not None
                for r in p["tp_ladder"] if r.get("premium") is not None)
@@ -309,6 +314,7 @@ def test_payload_fresh_real_delta_not_overwritten_by_estimate():
     eng._overlay_delta_at = _time_mod.monotonic()
     p = json.loads(eng._build_price_payload())
     assert p["delta"] == -0.42 and p["delta_source"] == "entry"
+    assert p["delta_conversion_eligible"] is True
 
 
 def test_payload_stale_real_delta_falls_back_to_estimate():
@@ -318,6 +324,9 @@ def test_payload_stale_real_delta_falls_back_to_estimate():
     eng._overlay_delta_at = _time_mod.monotonic() - (oe.OVERLAY_DELTA_STALE_S + 60)
     p = json.loads(eng._build_price_payload())
     assert p["delta_source"] == "estimated" and p["delta"] < 0
+    assert p["delta_conversion_eligible"] is False
+    # Stale real cache is untouched by the estimate (true source/age kept).
+    assert eng._overlay_delta == -0.42 and eng._overlay_delta_source == "snapshot"
 
 
 def test_payload_no_anchor_stays_no_delta():
@@ -400,19 +409,52 @@ def test_refresh_cadence_300s_once_real_delta_fresh():
     assert eng._overlay_delta == pytest.approx(-0.40)
 
 
-def test_estimated_source_keeps_30s_retry():
+def test_estimated_display_keeps_30s_retry_and_never_caches():
     eng = _engine()
+    eng.contract_symbol = _future_put_symbol()
     _real_refresh(eng)
-    eng._overlay_delta, eng._overlay_delta_source = -0.66, "estimated"
-    eng._overlay_delta_at = _time_mod.monotonic()          # estimate is fresh…
+    eng._overlay_delta, eng._overlay_delta_source = None, None
+    eng._overlay_delta_at = 0.0
+    # Display runs on a per-call estimate while greeks are absent…
+    p = json.loads(eng._build_price_payload())
+    assert p["delta_source"] == "estimated"
+    assert eng._overlay_delta is None          # …but nothing is cached
     client = MagicMock()
     client.get_option_snapshot.return_value = {eng.contract_symbol: _Snap(None)}
     client.get_option_chain.return_value = {}
     eng.option_client = client
     eng._overlay_delta_try_at = _time_mod.monotonic() - 31
-    eng._maybe_refresh_overlay_delta()                     # …but greeks retry anyway
+    eng._maybe_refresh_overlay_delta()                     # greeks retry anyway
     _wait_inflight(eng)
     assert client.get_option_snapshot.call_count == 1
-    # Miss does not clobber the estimate the chart is drawing from.
-    assert eng._overlay_delta == pytest.approx(-0.66)
-    assert eng._overlay_delta_source == "estimated"
+    # Miss leaves the real cache empty; display still estimates.
+    assert eng._overlay_delta is None and eng._overlay_delta_source is None
+    p = json.loads(eng._build_price_payload())
+    assert p["delta_source"] == "estimated"
+    assert p["delta_conversion_eligible"] is False
+
+
+def test_estimate_computation_cannot_overwrite_landing_real_greeks(monkeypatch):
+    # Race regression (2026-12-14 review): real greeks land WHILE an
+    # estimate is being computed. The estimate must not be written into
+    # the real cache, and the next display call must use the real delta
+    # with its true source — never an estimate labelled "snapshot".
+    eng = _engine()
+    eng.contract_symbol = _future_put_symbol()
+    eng._overlay_delta, eng._overlay_delta_source = None, None
+    eng._overlay_delta_at = 0.0
+
+    def landing_estimate(**kwargs):
+        # Simulate the refresh worker landing mid-computation.
+        eng._overlay_delta = -0.42
+        eng._overlay_delta_source = "snapshot"
+        eng._overlay_delta_at = _time_mod.monotonic()
+        return -0.66
+
+    monkeypatch.setattr(oe, "_bs_estimated_delta", landing_estimate)
+    delta, source, age = eng._overlay_delta_for_display(1.40)
+    assert (delta, source, age) == (-0.66, "estimated", 0.0)   # truthful label
+    assert eng._overlay_delta == -0.42                          # cache intact
+    assert eng._overlay_delta_source == "snapshot"
+    delta, source, age = eng._overlay_delta_for_display(1.40)
+    assert delta == -0.42 and source == "snapshot"              # real wins next

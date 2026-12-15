@@ -280,7 +280,7 @@ interface AdvancedPriceChartProps {
   /** A selected line was dragged and let go at this price. */
   onTradeLineDragEnd?: (key: string, price: number) => void;
   /** Live quote for relabelling a dragged line (premium / %), or null. */
-  tradeQuote?: { stock: number; premium: number; delta: number; entry: number } | null;
+  tradeQuote?: { stock: number; premium: number; delta: number; entry: number; deltaSource?: string | null } | null;
   /** The exit sheet's dashed preview line, or null. */
   previewLine?: { price: number; color: string; style: 'dashed' | 'dotted'; title: string } | null;
 }
@@ -1895,7 +1895,8 @@ export const AdvancedPriceChart: React.FC<AdvancedPriceChartProps> = ({
                   else {
                     const prem = tradeQuote.premium + (price - tradeQuote.stock) * tradeQuote.delta;
                     const pct = tradeQuote.entry ? Math.round(((prem - tradeQuote.entry) / tradeQuote.entry) * 100) : 0;
-                    const tail = ` ≈ $${prem.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct}%)`;
+                    const est = tradeQuote.deltaSource === 'estimated' ? ' est.' : '';
+                    const tail = ` ≈ $${prem.toFixed(2)}${est} (${pct >= 0 ? '+' : ''}${pct}%)`;
                     const flipped = line.kind === 'TP' && prem < tradeQuote.premium;
                     title = `${flipped ? '→ SL' : line.label}${tail}`;
                     if (flipped) color = colors.error;

@@ -53,6 +53,13 @@ interface UpdateStrategyExitsPayload {
   /** The FULL list of user TP lines (chart / Edit card) — the server
    *  validates, reserves qty and carves the first line out of TP1. */
   tp_rungs?: TpRungInput[];
+  /** Conversion-time delta evidence for an engine TP1/TP2 premium that was
+   *  converted from a stock price with real greeks (provenance only;
+   *  absent for direct premium edits). */
+  tp1_conversion_delta?: number | null;
+  tp1_conversion_delta_source?: string | null;
+  tp2_conversion_delta?: number | null;
+  tp2_conversion_delta_source?: string | null;
   /** Chart stop set by stock price (inline exit lines §4): a number sets or
    *  moves it, null clears it. Fires on 1m underlying closes, no delta. */
   sl_stock_price?: number | null;

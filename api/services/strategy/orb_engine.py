@@ -63,8 +63,21 @@ OVERLAY_DELTA_RETRY_S = 30
 # delta takes over so the lines keep drawing, labelled ≈.
 OVERLAY_DELTA_STALE_S = 330
 # Sources that are real greeks. Anything else (None, "estimated") means
-# the retry cadence applies and the estimate may stand in.
+# the retry cadence applies and the estimate may stand in FOR DISPLAY.
+# The distinction is load-bearing (2026-12-14 review): an estimated delta
+# may place ≈-labelled chart lines, but it must never convert a stock
+# price into an executable premium target. Conversion is real-only.
 OVERLAY_DELTA_REAL_SOURCES = frozenset({"entry", "snapshot", "chain", "chain-full"})
+
+
+def overlay_delta_conversion_eligible(source, age_s) -> bool:
+    """Whether a delta may convert stock <-> premium for a saved exit.
+
+    Display delta may be estimated; conversion delta may not. Only fresh
+    real greeks (entry/snapshot/chain) are eligible.
+    """
+    return (source in OVERLAY_DELTA_REAL_SOURCES
+            and isinstance(age_s, (int, float)) and age_s <= OVERLAY_DELTA_STALE_S)
 
 # Stream-dead exit-evaluation fast path (2026-10-11): when the option stream
 # stops delivering ticks for a held contract, the 1-minute bar cadence is too
@@ -453,9 +466,10 @@ class ORBEngine(GateWatchMixin):
             self._overlay_delta            = None
             self._overlay_delta_at         = 0.0
             # Last greeks-refresh ATTEMPT (cadence gate), split from
-            # _overlay_delta_at (age of the current value): an estimated
-            # delta restamps _at on every push, which must not starve the
-            # 30s greeks retry.
+            # _overlay_delta_at (age of the cached REAL delta). Estimated
+            # display delta is computed per call and never stored here, so
+            # it cannot starve the 30s greeks retry or be mislabelled as
+            # snapshot/chain greeks by a concurrent refresh.
             self._overlay_delta_try_at     = 0.0
             self._overlay_delta_inflight   = False
             self._overlay_delta_source     = None
@@ -4312,12 +4326,14 @@ class ORBEngine(GateWatchMixin):
         pnl_pct      = ((mid - entry_p) / entry_p * 100) if entry_p > 0 else 0
         market_value = mid * em.qty_remaining * 100
         em_state     = em.to_dict()
-        # Effective overlay delta for this push: fresh real greeks if we
-        # have them, else an estimate anchored to the live premium
+        # Effective DISPLAY delta for this push: fresh real greeks if we
+        # have them, else a per-call estimate anchored to the live premium
         # (source "estimated") so the chart lines draw instead of
-        # vanishing (2026-12-14). Stored back on the engine, so the
-        # ladder projection below and the REST exit-state read the same
-        # value the client is told about.
+        # vanishing (2026-12-14). The estimate is passed explicitly to the
+        # ladder projection; it is never written into the real-greeks
+        # cache. delta_conversion_eligible tells the client whether this
+        # delta may convert a stock price into a saved premium (real
+        # greeks only — estimated lines stay visible, conversion blocks).
         _delta, _delta_source, _delta_age = self._overlay_delta_for_display(mid)
         payload = _json.dumps({
             "type":          "price_update",
@@ -4393,6 +4409,7 @@ class ORBEngine(GateWatchMixin):
             "delta":                _delta,
             "delta_source":         _delta_source,
             "delta_age_s":          _delta_age,
+            "delta_conversion_eligible": overlay_delta_conversion_eligible(_delta_source, _delta_age),
             "quote_age_s":          round(time.time() - getattr(self, "_last_stream_tick_wall", time.time()), 1),
             "be_stop_active":       em.be_stop_active,
             "be_level":             round(em.breakeven_level(), 4),
@@ -4404,23 +4421,34 @@ class ORBEngine(GateWatchMixin):
             # order) with each level's stock price from the snapshot delta
             # (spec 2026-11-10 §7). stock_price is None — never guessed —
             # when delta/underlying/mid is missing; the client labels that.
-            "tp_ladder":            self._ladder_with_stock(em, mid),
+            "tp_ladder":            self._ladder_with_stock(em, mid, display_delta=_delta),
         })
         self._maybe_refresh_overlay_delta()
         return payload
 
-    def _ladder_with_stock(self, em, mid: float) -> list:
+    def _ladder_with_stock(self, em, mid: float, display_delta=None) -> list:
         """em.ladder() + stock_price = underlying + (premium − mid) / delta.
         A user line keeps the stock price it was drawn at only as its label
         source; the live projection here is what the chart plots. A
         stock-only line (no premium — set by stock price, no delta) has
         nothing to project from: its stored stock price IS its position,
-        so it is kept as-is."""
+        so it is kept as-is.
+
+        ``display_delta`` is the per-call display delta (real or estimated)
+        from _overlay_delta_for_display. It is passed in rather than read
+        from the cache because estimates are never stored in the
+        real-greeks cache. When omitted, only the cached real delta is
+        used."""
         try:
             ladder = em.ladder() if hasattr(em, "ladder") else []
         except Exception:
             return []
-        delta = self._overlay_delta
+        if display_delta is not None:
+            delta = display_delta
+        elif getattr(self, "_overlay_delta_source", None) in OVERLAY_DELTA_REAL_SOURCES:
+            delta = self._overlay_delta
+        else:
+            delta = None
         u = self._last_underlying_price
         for x in ladder:
             if x.get("premium") is None:
@@ -4458,15 +4486,19 @@ class ORBEngine(GateWatchMixin):
         Fresh real greeks win. Otherwise — no greeks ever landed
         (2026-12-14), or the real delta went stale while refreshes keep
         missing — estimate delta from the live premium (Black-Scholes
-        with IV implied from mid; see black_scholes.estimated_delta),
-        store it with source "estimated", and report age 0: it is
-        recomputed from the current spot/premium on every push, so it is
-        an estimate of NOW, not a seed. The greeks refresh keeps
-        retrying on OVERLAY_DELTA_RETRY_S meanwhile and a real delta
-        replaces the estimate the moment one lands. If no estimate can
-        be anchored (no spot/premium), the stored value passes through
-        untouched so the client can still say "no delta" / "delta
-        stale" honestly. Display only — exits never read this.
+        with IV implied from mid; see black_scholes.estimated_delta) and
+        report age 0: it is recomputed from the current spot/premium on
+        every push, so it is an estimate of NOW, not a seed.
+
+        The estimate is returned per call and NEVER stored in
+        _overlay_delta/_overlay_delta_source/_overlay_delta_at. Those
+        fields are the real-greeks cache only. That separation is the
+        race fix from the 2026-12-14 review: a greeks refresh landing
+        while an estimate is being computed can no longer interleave
+        value/source/timestamp writes and label the estimate as fresh
+        snapshot greeks. Display only — exits never read this, and
+        conversion requires real greeks (see
+        overlay_delta_conversion_eligible).
         """
         now = time.monotonic()
         if self._overlay_real_delta_fresh(now):
@@ -4490,17 +4522,15 @@ class ORBEngine(GateWatchMixin):
         except Exception:
             est = None
         if est is not None:
-            # A greeks refresh landing concurrently could be overwritten
-            # by this estimate; the next 30s retry restores the real
-            # delta and the lines draw either way, so no lock is taken
-            # on the push path for a display value.
-            self._overlay_delta = round(float(est), 4)
-            self._overlay_delta_source = "estimated"
-            self._overlay_delta_at = now
-            return self._overlay_delta, "estimated", 0.0
-        age = (round(now - self._overlay_delta_at, 1)
-               if self._overlay_delta is not None else None)
-        return self._overlay_delta, getattr(self, "_overlay_delta_source", None), age
+            return round(float(est), 4), "estimated", 0.0
+        # No estimate can be anchored. Pass through only a real cached
+        # delta with its true source/age (stale is labelled stale by the
+        # client); never resurrect a non-real cached value.
+        if (self._overlay_delta is not None
+                and getattr(self, "_overlay_delta_source", None) in OVERLAY_DELTA_REAL_SOURCES):
+            return (self._overlay_delta, self._overlay_delta_source,
+                    round(now - self._overlay_delta_at, 1))
+        return None, None, None
 
     def _maybe_refresh_overlay_delta(self, force: bool = False) -> None:
         """Refresh the chart overlay's cached delta off-thread: at most every
@@ -4613,9 +4643,8 @@ class ORBEngine(GateWatchMixin):
                     # an estimate (or nothing); info when a fresh real
                     # delta is already in hand and this was just a
                     # scheduled refresh missing.
-                    state = ("estimated delta in use"
-                             if self._overlay_delta_source == "estimated"
-                             else "no delta yet" if self._overlay_delta is None
+                    state = ("no real delta yet (estimated display)"
+                             if self._overlay_delta is None
                              else f"real delta {time.monotonic() - self._overlay_delta_at:.0f}s old")
                     log = (logger.info if self._overlay_real_delta_fresh()
                            else logger.warning)
@@ -4630,8 +4659,8 @@ class ORBEngine(GateWatchMixin):
                 # Stamp the ATTEMPT even on failure so a dead endpoint is
                 # retried on cadence (30s while no fresh real delta, 300s
                 # once one lands), not hammered. _overlay_delta_at is
-                # only stamped when a value actually lands (or an
-                # estimate is recomputed) — it is the value's age.
+                # only stamped when a REAL delta actually lands — it is
+                # the cached greeks' age. Estimates never touch it.
                 if symbol == self.contract_symbol:
                     self._overlay_delta_try_at = time.monotonic()
                 self._overlay_delta_inflight = False

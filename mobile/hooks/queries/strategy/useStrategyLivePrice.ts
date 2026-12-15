@@ -31,6 +31,13 @@ export interface TpRungInput {
   qty: number;
   stock_price?: number | null;
   source?: 'chart-long-press' | 'edit-card';
+  /** Conversion-time delta evidence: set ONLY when this premium was
+   *  converted from a stock price with real greeks, captured at conversion
+   *  time (not save time) for provenance logging. Absent for direct
+   *  premium edits and stock-only lines. Never "estimated" — estimated
+   *  delta cannot convert (2026-12-14 review). */
+  conversion_delta?: number | null;
+  conversion_delta_source?: string | null;
 }
 
 export interface LivePriceData {
@@ -115,8 +122,12 @@ export interface LivePriceData {
   /** Live option delta (signed: PUT < 0), cached server-side ≤15s / 1m bar. */
   delta?:          number | null;
   delta_age_s?:    number | null;
-  /** Where `delta` came from — "snapshot", "chain", "entry", … */
+  /** Where `delta` came from — "snapshot", "chain", "entry", "estimated".
+   *  "estimated" is display-only: lines draw ≈, conversion is blocked. */
   delta_source?:   string | null;
+  /** Whether `delta` may convert stock↔premium for a saved exit
+   *  (fresh real greeks only). Absent on an older backend. */
+  delta_conversion_eligible?: boolean | null;
   /** Age of the option quote behind mid_price when this push was built. */
   quote_age_s?:    number | null;
   be_stop_active?: boolean | null;

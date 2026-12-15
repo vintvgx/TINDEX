@@ -6,7 +6,7 @@
 // reached, duplicates, the TP cap) is the backend's; its reason is toasted.
 
 import type { LadderRung, LivePriceData, TpRungInput } from '@/hooks/queries/strategy/useStrategyLivePrice';
-import { premiumAt, type Quote } from '@/lib/exitConversion';
+import { ESTIMATED_CONVERSION_REASON, isRealDeltaSource, premiumAt, type Quote } from '@/lib/exitConversion';
 
 export type ExitLive = LivePriceData & { tp_ladder?: LadderRung[] | null; sl_stock_price?: number | null };
 export type ExitPlan = { body: Record<string, unknown>; done: string } | { error: string };
@@ -83,10 +83,26 @@ export function planMove(key: string, kind: 'TP' | 'SL' | 'BE', price: number, l
   const p = round2(price);
   if (kind === 'SL') return { body: { sl_stock_price: p }, done: `Stop moved to ${$(p)} stock` };
   if (key === 'tp1' || key === 'tp2') {
-    // Engine levels are premiums: moving one by stock price needs a delta.
+    // Engine levels are premiums: moving one by stock price CONVERTS the
+    // dragged stock price into a saved premium, so it needs REAL delta.
+    // An estimated delta draws the ≈ line but must never arm the exit
+    // (2026-12-14 review) — the overlay also makes the line undraggable
+    // while estimated; this is the gate if a drag gets through anyway.
     if (!quote) return { error: `Moving ${key.toUpperCase()} needs a live delta — set it in the edit modal` };
+    if (!isRealDeltaSource(quote.deltaSource)) {
+      return { error: `Moving ${key.toUpperCase()}: ${ESTIMATED_CONVERSION_REASON} — set the premium in the edit modal` };
+    }
     const prem = round2(premiumAt(quote, p));
-    return { body: { [key]: prem }, done: `${key.toUpperCase()} moved to $${prem.toFixed(2)} (≈ ${$(p)} stock)` };
+    return {
+      body: {
+        [key]: prem,
+        // Conversion-time provenance: the delta/source used HERE, so a
+        // greeks refresh before the save lands can't rewrite history.
+        [`${key}_conversion_delta`]: quote.delta,
+        [`${key}_conversion_delta_source`]: quote.deltaSource,
+      },
+      done: `${key.toUpperCase()} moved to $${prem.toFixed(2)} (≈ ${$(p)} stock)`,
+    };
   }
   const rungs = userRungs(live.tp_ladder);
   if (!rungs.some(r => r.id === key)) return { error: 'That line already sold — it can’t be moved' };
