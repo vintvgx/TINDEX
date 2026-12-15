@@ -1766,6 +1766,42 @@ _OPENAPI = {
                 "silent": {"type": "boolean",
                            "description": "Skip the push notification"},
             }, ["content"]))},
+        "/muse/briefing/daily": {"post": _op(
+            "publishBriefingDaily", "Publish Your Book Daily",
+            "Publish the Briefing v2 holdings Daily (alias of POST /briefing/daily — same handler). "
+            "Upserts by date; silent=true skips the push notification. consumed_news_ids clears the "
+            "queue flags of news items this Daily folded in.",
+            body=_body({
+                "date": {"type": "string", "format": "date",
+                         "description": "Daily date YYYY-MM-DD (default: today ET)"},
+                "payload": {"type": "object",
+                            "description": "Briefing v2 payload (portfolio, holdings, swap_watch, "
+                                           "attention, upcoming, notes, checkpoints; holdings/swap_watch "
+                                           "items may carry verdict H|B|S + confluence 1-10 + why)"},
+                "silent": {"type": "boolean",
+                           "description": "Skip the push notification"},
+                "consumed_news_ids": {"type": "array", "items": {"type": "string"},
+                                      "description": "News item ids this Daily consumed"},
+            }, ["payload"]))},
+        "/muse/briefing/news": {"post": _op(
+            "ingestBriefingNews", "Ingest scored news item",
+            "Ingest one pertinence-scored news item for a tracked name (alias of POST /briefing/news — "
+            "same handler). Score >= threshold pushes (9-10 CRITICAL, 7-8 GENERAL, quiet-hours hold "
+            "for 7-8); below threshold it becomes a Daily note. Deduped on dedupe_key "
+            "(default: derived from ticker + headline).",
+            body=_body({
+                "ticker": {"type": "string"},
+                "headline": {"type": "string"},
+                "score": {"type": "integer", "description": "Pertinence 1-10"},
+                "kind": {"type": "string", "enum": ["news", "price_move"],
+                         "description": "Default news"},
+                "source": {"type": "string"},
+                "url": {"type": "string"},
+                "rationale": {"type": "string", "description": "Why this score, for this book"},
+                "dedupe_key": {"type": "string",
+                               "description": "Optional; derived from ticker + headline when omitted"},
+                "published_at": {"type": "string", "format": "date-time"},
+            }, ["ticker", "headline", "score"]))},
         "/muse/digest/compose": {"get": _op(
             "composeDigest", "Compose digest inputs",
             "Score the morning-brief universe (or ?tickers= override) with the brief "

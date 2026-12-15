@@ -22,7 +22,7 @@ const ROUTE_BY_SCREEN: Record<string, string> = {
   // Home (feed.tsx) — the Market Digest modal presents on top of it, same
   // pattern as `section` deep-links into the Home pager (see feed.tsx).
   market_digest: '/(app)/(tabs)/feed',
-  // Morning brief (brief / confirm / order pushes) — the ORB tab's Brief page.
+  // Your Book (Briefing v2 news/Daily pushes) — the ORB tab's Your Book page.
   brief:         '/(app)/(tabs)/orb',
 };
 
@@ -59,6 +59,15 @@ export function navigateFromNotification(data: NotificationData | undefined | nu
 
   const params: Record<string, string> = {};
   if (SECTION_BY_SCREEN[screen])    params.section = SECTION_BY_SCREEN[screen];
+  // Briefing v2 pushes carry which Your Book view to open (daily | news)
+  // and, for news, the exact item to scroll to and highlight; the pager
+  // consumes `section`, the Briefing screen reads these two.
+  if (screen === 'brief' && data.section != null) {
+    params.briefing_section = String(data.section);
+  }
+  if (screen === 'brief' && data.news_item_id != null) {
+    params.briefing_item_id = String(data.news_item_id);
+  }
   if (data.symbol != null)          params.symbol = String(data.symbol);
   if (data.paper_mode != null)      params.paper_mode = String(data.paper_mode);
   if (data.review_date != null)     params.review_date = String(data.review_date);

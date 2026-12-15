@@ -33,8 +33,8 @@ import { useSoldTradeAlert } from './cards/useSoldTradeAlert';
  * - Collapses to a slim strip on scroll (driven by the parent's scrollY),
  *   expands back on scroll up — springy, like the reference video.
  * - Horizontal swipe between views: charts | account (live funds +
- *   performance) | brief | open (held contracts → edit sheet) | watched
- *   (tracked → contract window) | news | signals.
+ *   performance) | brief (Your Book Daily summary) | open (held contracts
+ *   → edit sheet) | watched (tracked → contract window) | news.
  * - Collapsed, each view shows its own one-line summary
  *   (DynamicCollapsedSummary).
  * - Rendered by the parent as an OVERLAY above its ScrollView (not inside
@@ -82,7 +82,7 @@ export function DynamicCard({
   const colors = useThemeColors();
   const { width } = useWindowDimensions();
   const pageWidth = width - 28; // parent horizontal padding
-  // Morning Brief auto-shows until it's accessed (once per day).
+  // Your Book auto-shows until it's accessed (once per day).
   const [viewIndex, setViewIndex] = useState(0);
   const [collapsed, setCollapsed] = useState(false);
   const [tickerInfo, setTickerInfo] = useState<TickerInfo>({ ticker: '', price: null, changePct: null });
