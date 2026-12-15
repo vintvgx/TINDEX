@@ -412,6 +412,7 @@ export function LivePositionPanel({
             delta: live?.delta ?? null,
             delta_source: live?.delta_source ?? null,
             delta_age_s: live?.delta_age_s ?? null,
+    delta_conversion_eligible: live?.delta_conversion_eligible ?? null,
           }}
         />
       )}

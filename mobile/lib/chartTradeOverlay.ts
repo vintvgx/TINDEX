@@ -77,8 +77,10 @@ export interface TradeOverlayFrame {
   linesNote: string | null;
   markers: OverlayMarker[];
   /** Live quote behind the lines (null when delta/underlying/mid is missing) —
-   *  lets the chart relabel a line's premium / % while it's being dragged. */
-  quote: { stock: number; premium: number; delta: number; entry: number } | null;
+   *  lets the chart relabel a line's premium / % while it's being dragged.
+   *  deltaSource travels with it: an estimated quote may relabel a drag
+   *  preview (≈) but planMove must refuse to convert with it. */
+  quote: { stock: number; premium: number; delta: number; entry: number; deltaSource: string | null } | null;
   /** Live underlying (null before the first quote) — drag relabel + chips. */
   stock: number | null;
   /** Changes on any state transition → redraw immediately (see shouldRedraw). */
@@ -105,6 +107,7 @@ export interface OverlayLiveExtras {
   delta?: number | null;
   delta_source?: string | null;
   delta_age_s?: number | null;
+  delta_conversion_eligible?: boolean | null;
   quote_age_s?: number | null;
   be_stop_active?: boolean | null;
   be_level?: number | null;
@@ -278,6 +281,13 @@ function linesFor(t: OverlayTradeInput, now: number): {
   const deltaAge = isNum(live.delta_age_s) ? live.delta_age_s : null;
   const deltaStale = deltaRaw != null && deltaAge != null && deltaAge > DELTA_STALE_S;
   const delta = deltaStale ? null : deltaRaw;
+  // Engine-estimated delta (greeks absent — 2026-12-14): lines draw,
+  // but every premium line is ≈-marked and the note says so. A real
+  // delta replacing it drops the marks on the next push. Estimated is
+  // DISPLAY-ONLY: engine TP lines are not draggable into a premium
+  // conversion while estimated (below); user lines still drag to a
+  // stock-only target and the stop still drags by stock price.
+  const deltaEstimated = !sim && delta != null && live.delta_source === 'estimated';
   const u = isNum(live.underlying_price) ? live.underlying_price : null;
   const cur = isNum(live.mid_price) ? live.mid_price : null;
   const lowDelta = !sim && delta != null && Math.abs(delta) < LOW_DELTA;
@@ -311,6 +321,7 @@ function linesFor(t: OverlayTradeInput, now: number): {
     else if (deltaStale) note = `${unavailable} — delta stale (${src}${age})`;
     else if (u == null) note = `${unavailable} — no underlying price yet`;
     else if (cur == null) note = `${unavailable} — no live premium`;
+    else if (deltaEstimated && want.some(w => w.premium != null)) note = `Lines are estimates — delta estimated (Δ ${Math.abs(delta!).toFixed(2)}, no greeks)`;
     else if (lowDelta && want.some(w => w.premium != null)) note = `Lines are estimates — low delta Δ ${Math.abs(delta!).toFixed(2)}`;
   }
 
@@ -323,7 +334,7 @@ function linesFor(t: OverlayTradeInput, now: number): {
     const placedByStock = isNum(w.stockPrice) && w.premium == null;
     const realized = w.hit && isNum(w.hitPremium) ? realizedPct(w.hitPremium, entry) : null;
     const suffix = (w.hit ? (realized ?? '') : w.pending ? ' · arms after first TP' : '')
-      + (lowDelta && !placedByStock ? ' · ≈' : '');
+      + ((lowDelta || deltaEstimated) && !placedByStock ? ' · ≈' : '');
     // "TP @ $793.12" for a stock line; a premium line keeps "TP1 · $1.30".
     const body = placedByStock ? `${w.label} @ $${w.stockPrice!.toFixed(2)}` : `${w.label} · $${fmtPrem(w.premium ?? 0)}`;
     lines.push({
@@ -333,8 +344,16 @@ function linesFor(t: OverlayTradeInput, now: number): {
       user: !!w.user,
       hit: !!w.hit,
       // BE lives in the edit modal only (§6); engine premium lines move only
-      // while a delta can place them.
-      editable: !w.hit && !w.pending && !sim && w.kind !== 'BE' && (placedByStock || delta != null),
+      // while a delta can place them — and an ENGINE TP line additionally
+      // needs REAL delta, because letting go converts the dragged stock
+      // price into a saved premium (planMove). While delta is estimated
+      // the line stays visible ≈ but is not draggable; direct premium
+      // editing in the sheet remains available. User TP lines (drag =
+      // stock-only) and the SL (drag = stock stop) need no conversion
+      // and stay editable.
+      editable: !w.hit && !w.pending && !sim && w.kind !== 'BE'
+        && (placedByStock || delta != null)
+        && !(deltaEstimated && w.kind === 'TP' && !w.user),
       price: Math.round(price * 100) / 100,
       premium: w.premium,
       style: w.style,
@@ -346,12 +365,13 @@ function linesFor(t: OverlayTradeInput, now: number): {
     });
   }
   const sig = [
-    live.qty_remaining, tp1Hit, !!live.tp2_hit, beArmed, stale, lowDelta, note ?? '',
+    live.qty_remaining, tp1Hit, !!live.tp2_hit, beArmed, stale, lowDelta, deltaEstimated, note ?? '',
     ladder.map(r => `${r.key}:${r.premium}:${r.stock_price ?? ''}:${r.qty}:${r.hit}`).join(','),
     live.runner_mode ?? '', live.sl_enabled ?? '', live.hard_stop ?? '', stockStop ?? '',
     ladder.map(r => r.hit_premium ?? '').join(','),
   ].join('|');
-  const quote = !sim && delta != null && u != null && cur != null ? { stock: u, premium: cur, delta, entry } : null;
+  const quote = !sim && delta != null && u != null && cur != null
+    ? { stock: u, premium: cur, delta, entry, deltaSource: live.delta_source ?? null } : null;
   return { lines, note, sig, refPrice: u, quote };
 }
 

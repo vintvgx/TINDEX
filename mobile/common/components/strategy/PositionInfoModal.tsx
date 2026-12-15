@@ -68,6 +68,7 @@ export interface PositionInfoData {
   delta?: number | null;
   delta_source?: string | null;
   delta_age_s?: number | null;
+  delta_conversion_eligible?: boolean | null;
 }
 
 interface Props {
@@ -316,6 +317,15 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
     }
     if (tp1 !== undefined && !isNaN(tp1)) payload.tp1 = tp1;
     if (tp2Editable && tp2 !== undefined && !isNaN(tp2)) payload.tp2 = tp2;
+    // Conversion-time provenance for ladder-converted engine TPs.
+    if (hasLadder && ladder.tp1Conversion) {
+      payload.tp1_conversion_delta = ladder.tp1Conversion.delta;
+      payload.tp1_conversion_delta_source = ladder.tp1Conversion.source;
+    }
+    if (hasLadder && ladder.tp2Conversion) {
+      payload.tp2_conversion_delta = ladder.tp2Conversion.delta;
+      payload.tp2_conversion_delta_source = ladder.tp2Conversion.source;
+    }
     if (slChanged) payload.sl_enabled = slOn;
     if (tpChanged) payload.tp_enabled = tpOn;
     if (slOn && (stopMode !== initial.current.stopMode || (stopMode === 'TIMER' && graceMinutes !== initial.current.minutes))) {
@@ -571,7 +581,7 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
                     qtyRemaining={data.qty_remaining}
                     stock={data.underlying_price}
                     mid={data.mid_price}
-                    delta={{ delta: data.delta, source: data.delta_source, ageS: data.delta_age_s }}
+                    delta={{ delta: data.delta, source: data.delta_source, ageS: data.delta_age_s, conversionEligible: data.delta_conversion_eligible }}
                     colors={colors}
                     visible={visible}
                     onChange={setLadderEdit}

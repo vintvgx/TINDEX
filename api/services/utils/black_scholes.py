@@ -56,6 +56,116 @@ def black_scholes_price(
     return strike * discount * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
 
 
+def black_scholes_delta(
+    spot: float,
+    strike: float,
+    years_to_expiry: float,
+    volatility: float,
+    risk_free_rate: float,
+    option_type: OptionType,
+) -> float:
+    """Signed Black-Scholes delta: CALL in [0, 1], PUT in [-1, 0].
+
+    At years_to_expiry <= 0 or volatility <= 0 the model collapses to the
+    expiry step function (1 / 0.5 / 0 by moneyness), mirroring
+    black_scholes_price's intrinsic-value fallback.
+    """
+    if spot <= 0 or strike <= 0:
+        return 0.0
+    if years_to_expiry <= 0 or volatility <= 0:
+        call_delta = 1.0 if spot > strike else 0.5 if spot == strike else 0.0
+    else:
+        sqrt_t = math.sqrt(years_to_expiry)
+        d1 = (
+            math.log(spot / strike)
+            + (risk_free_rate + 0.5 * volatility ** 2) * years_to_expiry
+        ) / (volatility * sqrt_t)
+        call_delta = _norm_cdf(d1)
+    return call_delta if option_type == "CALL" else call_delta - 1.0
+
+
+def implied_volatility(
+    price: float,
+    spot: float,
+    strike: float,
+    years_to_expiry: float,
+    risk_free_rate: float,
+    option_type: OptionType,
+    *,
+    lo: float = 0.01,
+    hi: float = 5.0,
+) -> float | None:
+    """Volatility that reprices the contract at `price`, by bisection.
+
+    Black-Scholes price is monotonic in volatility, so bisection is exact
+    and branch-free. A premium at/below the low-vol model price (deep
+    ITM/OTM, or a stale print under intrinsic) returns `lo`; a premium
+    above the high-vol model price returns `hi` — the caller gets the
+    nearest representable delta instead of a failure. None only for
+    inputs no volatility can price (non-positive price/spot/strike/time).
+    """
+    if price <= 0 or spot <= 0 or strike <= 0 or years_to_expiry <= 0:
+        return None
+    if price <= black_scholes_price(spot, strike, years_to_expiry, lo,
+                                     risk_free_rate, option_type):
+        return lo
+    if price >= black_scholes_price(spot, strike, years_to_expiry, hi,
+                                     risk_free_rate, option_type):
+        return hi
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if black_scholes_price(spot, strike, years_to_expiry, mid,
+                               risk_free_rate, option_type) < price:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+# |delta| bounds for an ESTIMATE: a near-0 delta would project premium
+# lines absurdly far across the chart, and a near-1 delta pretends to a
+# precision the estimate does not have.
+ESTIMATED_DELTA_MIN_ABS = 0.01
+ESTIMATED_DELTA_MAX_ABS = 0.99
+# Time floor for the estimate: inside the last minutes of a 0DTE contract
+# the true delta goes binary; flooring T keeps the estimate a usable
+# projection slope instead of a step function.
+ESTIMATED_DELTA_MIN_YEARS = 10.0 / (365.0 * 24.0 * 60.0)  # 10 minutes
+
+
+def estimated_delta(
+    *,
+    spot: float,
+    strike: float,
+    premium: float,
+    years_to_expiry: float,
+    option_type: OptionType,
+    risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+) -> float | None:
+    """Delta estimated from the live premium when no greeks are available.
+
+    Inverts Black-Scholes for the IV the current premium implies, then
+    reads delta off that IV — so the estimate is anchored to what the
+    contract actually trades at right now, not a moneyness heuristic.
+    Signed like a real delta (PUT negative), clamped to
+    ±[ESTIMATED_DELTA_MIN_ABS, ESTIMATED_DELTA_MAX_ABS]. None when spot,
+    strike, or premium is missing/non-positive (nothing to anchor to).
+    Display-only: callers must label it estimated and never feed exits.
+    """
+    if not all(math.isfinite(v) and v > 0 for v in (spot, strike, premium)):
+        return None
+    years = max(years_to_expiry, ESTIMATED_DELTA_MIN_YEARS)
+    iv = implied_volatility(premium, spot, strike, years,
+                            risk_free_rate, option_type)
+    if iv is None:
+        return None
+    delta = black_scholes_delta(spot, strike, years, iv,
+                                risk_free_rate, option_type)
+    magnitude = min(max(abs(delta), ESTIMATED_DELTA_MIN_ABS),
+                    ESTIMATED_DELTA_MAX_ABS)
+    return magnitude if option_type == "CALL" else -magnitude
+
+
 class SimulatedReturnsGrid(TypedDict):
     dates: list[str]
     spot_prices: list[float]
