@@ -959,7 +959,7 @@ def update_strategy_exits(strategy_id: str):
     """
     Update the live ExitManager's stop-loss and/or TP levels mid-trade.
     Body: { hard_stop?, tp1?, tp2?, sl_qty?, tp1_qty?, tp2_qty?, sl_grace_minutes?,
-            runner_mode?, cascade_enabled?, sl_enabled?, tp_enabled?, sl_floor_enabled?,
+            runner_mode?, cascade_enabled?, runner_hold_eod?, sl_enabled?, tp_enabled?, sl_floor_enabled?,
             sl_outer_floor?, be_grace_seconds?, cancel_be_grace?, tp_rungs?,
             sl_stock_price? }
     — all optional, only provided fields are changed. sl_stock_price is the
@@ -1005,6 +1005,7 @@ def update_strategy_exits(strategy_id: str):
         "tp2_qty":   int(data["tp2_qty"]) if "tp2_qty" in data else None,
         "runner_mode":     data.get("runner_mode"),
         "cascade_enabled": data["cascade_enabled"] if "cascade_enabled" in data else None,
+        "runner_hold_eod": data["runner_hold_eod"] if "runner_hold_eod" in data else None,
         "sl_enabled": data["sl_enabled"] if "sl_enabled" in data else None,
         "tp_enabled": data["tp_enabled"] if "tp_enabled" in data else None,
         "sl_floor_enabled": data["sl_floor_enabled"] if "sl_floor_enabled" in data else None,
@@ -1052,6 +1053,7 @@ def update_strategy_exits(strategy_id: str):
             "tp2": getattr(em, "tp2", None),
             "runner_mode": getattr(em, "_runner_mode", None),
             "cascade_enabled": getattr(em, "_cascade_enabled", None),
+            "runner_hold_eod": getattr(em, "_runner_hold_eod", None),
         }
         try:
             changed = em.apply_overrides(**kwargs)
@@ -1082,6 +1084,11 @@ def update_strategy_exits(strategy_id: str):
         )
     if "tp_enabled" in changed:
         exit_overrides_patch["disable_tp1_exit"] = not changed["tp_enabled"]
+    if "runner_hold_eod" in changed:
+        # Persist into the exit_overrides snapshot recover_position()
+        # rebuilds the profile from — an in-memory-only hold would
+        # silently re-arm the trail on the next Railway restart.
+        exit_overrides_patch["runner_hold_eod"] = changed["runner_hold_eod"]
     if "sl_stock_price" in changed:
         exit_overrides_patch["sl_stock_price"] = changed["sl_stock_price"]
     if "sl_floor_enabled" in changed:
@@ -2842,6 +2849,7 @@ def _engine_position_response(engine: ORBEngine):
             "sl_floor_custom":     em_state.get("sl_floor_custom", False),
             "runner_mode":         em_state.get("runner_mode", "trail"),
             "cascade_enabled":     em_state.get("cascade_enabled", True),
+            "runner_hold_eod":     em_state.get("runner_hold_eod", False),
         })
     except Exception:
         return jsonify({"active": False, "position": None, "paper_mode": engine.paper})

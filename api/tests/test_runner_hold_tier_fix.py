@@ -1,0 +1,235 @@
+"""
+0.8.17 — runner hold-to-EOD + LARGE-tier selection fix (Dec 15, 2026).
+
+Tier: composite +12 with $1.73 extension ran MEDIUM contract params
+because _enter_trade read the gate composite nested by direction while
+the gate stores it flat (CodeRabbit F2, PR #128) — composite_total was
+always None. Plus F1: standard selection returning None skipped the
+budget-OTM retry entirely.
+
+Hold: Kareem PATCHed the hard stop off mid-trade trying to hold the
+runner; the 20% trail (a separate system) sold anyway. runner_hold_eod
+is the explicit per-position override: post-TP1, trail/cascade/
+invalidation/BE stop don't sell; EOD close and the outer floor still do.
+"""
+import os
+import sys
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+import pytz
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from services.strategy.contract_selector import move_tier, select_contract  # noqa: E402
+from services.strategy.exit_manager import ExitManager  # noqa: E402
+from services.strategy.orb_engine import composite_total_from_gate  # noqa: E402
+from services.strategy.profiles import get_profile  # noqa: E402
+
+ET = pytz.timezone("America/New_York")
+ORB = {"orh": 701.77, "orl": 699.68}
+
+
+# ── F2: flat composite read ─────────────────────────────────────────────
+
+def test_composite_total_reads_flat_gate_shape():
+    gate = {"composite": {"direction": "PUT", "total": 12, "rows": []}}
+    assert composite_total_from_gate(gate, "PUT") == 12
+
+
+def test_composite_total_missing_is_none():
+    assert composite_total_from_gate(None, "PUT") is None
+    assert composite_total_from_gate({}, "PUT") is None
+    assert composite_total_from_gate({"composite": {}}, "CALL") is None
+    # MUSE-shaped snapshot (no composite key) stays None -> MEDIUM.
+    assert composite_total_from_gate({"muse": {"score": 9}}, "PUT") is None
+
+
+def test_composite_total_nested_fallback():
+    gate = {"composite": {"PUT": {"total": 11}}}
+    assert composite_total_from_gate(gate, "PUT") == 11
+
+
+@pytest.mark.parametrize("composite,trigger,level,direction,expected", [
+    (12, 697.95, 699.68, "PUT", "LARGE"),    # Dec 15 trade: +12, ext $1.73
+    (10, 698.68, 699.68, "PUT", "LARGE"),    # boundary: +10, ext $1.00
+    (12, 699.00, 699.68, "PUT", "MEDIUM"),   # strong but ext only $0.68
+    (9, 697.95, 699.68, "PUT", "MEDIUM"),    # extension without composite
+    (5, 699.20, 699.68, "PUT", "SMALL"),     # MODERATE leans near-ATM
+    (6, 699.20, 699.68, "PUT", "MEDIUM"),
+    (None, 697.95, 699.68, "PUT", "MEDIUM"),  # no composite -> unchanged
+])
+def test_move_tier_matrix(composite, trigger, level, direction, expected):
+    assert move_tier(composite, trigger, level, direction) == expected
+
+
+def _contract(ask):
+    return SimpleNamespace(
+        latest_quote=SimpleNamespace(ask_price=ask, bid_price=ask - 0.05),
+        greeks=None,
+    )
+
+
+def _put_chain(rows):
+    return {f"SPY261215P{int(s * 1000):08d}": _contract(a) for s, a in rows}
+
+
+class _FakeClient:
+    def __init__(self, chain):
+        self._chain = chain
+
+    def get_option_chain(self, _request):
+        return self._chain
+
+
+def test_dec15_levels_large_picks_further_otm_than_medium():
+    # Offset is anchored to the BREAKOUT LEVEL, not spot: at Dec 15's
+    # ORL $699.68 the LARGE window [2.00, 3.50] is strikes 696.18-697.68
+    # and MEDIUM [1.25, 2.50] is 697.18-698.43. With trigger $698.60
+    # (extension $1.08) LARGE leans to the 697P, MEDIUM takes the 698P.
+    # (At the actual Dec 15 trigger $697.95 both windows contain only
+    # the 697P — the tier fix alone would not have changed that strike;
+    # see audit. The regression that matters is composite reaching the
+    # selector at all.)
+    chain = _put_chain([(698, 2.60), (697, 2.14), (696, 1.72)])
+    profile = get_profile("TREND_RIDER")
+    medium = select_contract("SPY", "PUT", 698.60, 701.77, 699.68, {},
+                             _FakeClient(chain), profile, composite_total=None)
+    large = select_contract("SPY", "PUT", 698.60, 701.77, 699.68, {},
+                            _FakeClient(chain), profile, composite_total=12)
+    assert medium["strike"] == 698.0
+    assert large["strike"] == 697.0
+    assert large["ask"] < medium["ask"]
+
+
+# ── F1: budget retry reachable when standard selection is None ─────────
+
+def test_budget_selector_replays_coderabbit_example():
+    # PUT trigger $733.00, ORL $735.47, buying power $200: 734P $2.50 is
+    # ITM vs live, 733P $1.50 is $0.00 OTM vs live — standard selection
+    # returns None (live-OTM minimum); budget mode must still find 733P.
+    chain = _put_chain([(734, 2.50), (733, 1.50)])
+    profile = get_profile("TREND_RIDER")
+    standard = select_contract("SPY", "PUT", 733.00, 739.77, 735.47, {},
+                               _FakeClient(chain), profile)
+    assert standard is None
+    budget = select_contract("SPY", "PUT", 733.00, 739.77, 735.47, {},
+                             _FakeClient(chain), profile,
+                             budget_mode=True, budget_max_ask=2.00,
+                             budget_fib_level="1.0")
+    assert budget is not None
+    assert budget["strike"] == 733.0
+
+
+# ── Runner hold-to-EOD ──────────────────────────────────────────────────
+
+class _Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _em(entry=2.22, qty=4, **over):
+    profile = get_profile("TREND_RIDER", {
+        "runner_mode": "trail", "runner_trail_pct": 0.20,
+        "tp1_mult": 1.3, "tp2_mult": 1.6,
+        "tp1_close_pct": 0.25, "tp2_close_pct": 0.25,
+        "be_grace_seconds": 0, **over,
+    })
+    em = ExitManager(entry, qty, ORB, "PUT", "15:58", profile,
+                     is_zero_dte=True)
+    em._now = _Clock(ET.localize(datetime(2026, 12, 15, 10, 0)))
+    return em
+
+
+def _tick(em, price, advance_s=0):
+    if advance_s:
+        em._now.t += timedelta(seconds=advance_s)
+    a = em.evaluate(current_option_price=price, current_underlying_price=697.0)
+    if a["type"] != "HOLD":
+        em.update_qty(a["qty"])
+    return a
+
+
+def _to_runner(em):
+    """TP1 + TP2 filled, 2 runners left (Dec 15 shape)."""
+    _tick(em, 2.91)
+    a = _tick(em, 2.91)
+    assert a["reason"] == "TP1"
+    a = _tick(em, 3.60)          # through TP2 level 3.552
+    assert a["reason"] == "TP2"
+    assert em.qty_remaining == 2
+
+
+def test_hold_on_trail_and_be_do_not_sell_runner():
+    em = _em()
+    _to_runner(em)
+    changed = em.apply_overrides(runner_hold_eod=True)
+    assert changed["runner_hold_eod"] is True
+    # Bounce: premium collapses through trail floor AND breakeven.
+    for price in (2.70, 2.40, 2.22, 1.90, 1.60):
+        a = _tick(em, price, advance_s=120)
+        assert a["type"] == "HOLD", (price, a)
+    assert em.qty_remaining == 2
+
+
+def test_hold_off_rearms_trail_from_peak():
+    em = _em()
+    _to_runner(em)               # peak >= 3.60
+    em.apply_overrides(runner_hold_eod=True)
+    _tick(em, 2.70, advance_s=120)
+    em.apply_overrides(runner_hold_eod=False)
+    # Floor re-armed at peak x 0.8 (>= 2.88); price 2.70 is below it,
+    # fresh 60s confirm, then one contract sells.
+    a = _tick(em, 2.70)
+    assert a["reason"] == "RUNNER_TRAIL_CONFIRMING"
+    # Trail confirm reads wall-clock ET (not the cascade _now clock) —
+    # backdate the breach start past the 60s confirm window.
+    em._trail_breach_start -= timedelta(seconds=61)
+    a = _tick(em, 2.65)
+    assert a["reason"] == "RUNNER_TRAIL_STOP"
+    assert em.qty_remaining == 1
+
+
+def test_hold_on_outer_floor_still_sells():
+    # Floor is a separate toggle: hold does not disable it.
+    em = _em(sl_outer_floor_pct=0.50, sl_floor_enabled=True)
+    _to_runner(em)
+    em.apply_overrides(runner_hold_eod=True)
+    a = _tick(em, 1.10, advance_s=60)   # below 2.22 x 0.5 = 1.11
+    assert a["reason"] == "HARD_STOP_FLOOR"
+    assert a["type"] == "CLOSE_ALL"
+
+
+def test_hold_on_eod_close_still_fires():
+    em = _em()
+    _to_runner(em)
+    em.apply_overrides(runner_hold_eod=True)
+    em._now.t = ET.localize(datetime(2026, 12, 15, 15, 58))
+    # evaluate() reads wall-clock ET for EOD, not _now — patch via
+    # monkeypatching datetime in the module is brittle; instead assert
+    # the EOD branch precedes every hold gate by source order + simulate
+    # with a past eod_close_time.
+    em.eod_close_time = datetime.now(ET).time().replace(hour=0, minute=0)
+    a = _tick(em, 2.50)
+    assert a["reason"] == "EOD_CLOSE"
+
+
+def test_hold_pre_tp1_hard_stop_still_protects():
+    em = _em(sl_grace_enabled=False)
+    em.apply_overrides(runner_hold_eod=True)
+    # Below hard stop 2.22 x 0.7 = 1.554, sl_confirm_ticks=2.
+    _tick(em, 1.50)
+    a = _tick(em, 1.50)
+    assert a["reason"] == "HARD_STOP"
+
+
+def test_hold_survives_profile_roundtrip():
+    # Persisted exit_overrides -> get_profile must not drop the key.
+    profile = get_profile("TREND_RIDER", {"runner_hold_eod": True})
+    assert profile["runner_hold_eod"] is True
+    em = _em(runner_hold_eod=True)
+    assert em.to_dict()["runner_hold_eod"] is True

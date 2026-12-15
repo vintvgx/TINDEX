@@ -102,6 +102,7 @@ export interface LivePriceData {
    *  pre-select the toggle to what's actually in effect right now. */
   runner_mode?: 'trail' | 'be_hold' | 'none';
   cascade_enabled?: boolean;
+  runner_hold_eod?: boolean;
   /** Limit sell ladder: latest option bid/ask (either side may be null on a
    *  one-sided quote) and contracts resting in limit sells vs still free. */
   bid?: number | null;

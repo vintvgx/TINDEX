@@ -155,6 +155,19 @@ class ExitManager:
 
         self._runner_mode  = profile.get("runner_mode", "trail")
 
+        # Runner hold-to-EOD (0.8.17, Kareem Dec 15 2026): explicit
+        # per-position user override — "hold the runner regardless of
+        # price... ride out until the EOD." When ON and TP1 has hit
+        # (runner phase), the trail stop, cascade, runner invalidation,
+        # and the post-TP1 breakeven stop do not sell the runner. Still
+        # live: EOD close, the -50% outer floor if enabled (separate
+        # sl_floor_enabled toggle owns that), a user stock stop, TP2 /
+        # user rungs, manual sell. Pre-TP1 the hard stop still protects
+        # — this is a runner feature, not a no-stop entry. Persisted in
+        # exit_overrides so a restart can't silently re-arm the trail
+        # (the 2026-08-04 class of bug).
+        self._runner_hold_eod = bool(profile.get("runner_hold_eod", False))
+
         # Consolidation-exit was removed entirely (2026-07-29 — closed winning
         # positions too early on a normal post-TP1 pause; SL/TP1/TP2/cascade
         # now govern exits exclusively). volume_buffer remains for the
@@ -497,7 +510,13 @@ class ExitManager:
         # move updates hard_stop but never makes it live over a user's stock
         # stop. With no stock stop this is exactly the old test.
         stock_breach = self._sl_stock is not None and self._sl_stock_bars >= max(1, self._sl_ticks_needed)
-        premium_breach = self._sl_stock is None and current_option_price <= self.hard_stop
+        # Runner hold-to-EOD: the post-TP1 breakeven stop does not sell the
+        # runner while hold is on (pre-TP1 hard stop unaffected — be_stop_
+        # active is False then). A user stock stop stays live: it is an
+        # explicit level the user set, separate from runner management.
+        premium_breach = (self._sl_stock is None
+                          and current_option_price <= self.hard_stop
+                          and not (self._runner_hold_eod and self.be_stop_active))
         if (stock_breach or premium_breach) and not (self._sl_override_consumed and not self.be_stop_active):
             if not stock_breach:
                 self._sl_ticks += 1
@@ -703,6 +722,7 @@ class ExitManager:
         # contract, so it must not gate it, and the ratchet keeps updating
         # from the peak. (The cascade still never sells the last contract.)
         if (not _RUNNER_TRAIL_HARD_DISABLED and self._runner_mode == "trail"
+                and not self._runner_hold_eod
                 and self.tp1_hit and self.qty_remaining >= 1
                 and (not self._rungs or self.qty_remaining == 1 or self._free_qty() > 0)):
             new_trail = current_option_price * (1 - self.profile["runner_trail_pct"])
@@ -759,7 +779,8 @@ class ExitManager:
         # closes it in full — see _use_tp2 above), so "manage your own runner,
         # or let the stop handle it" already holds for both the single-contract
         # case and the runner of any multi-contract trade.
-        if self._cascade_fire_pending and self._cascade_active() and (not self._rungs or self._free_qty() > 0):
+        if (not self._runner_hold_eod and self._cascade_fire_pending
+                and self._cascade_active() and (not self._rungs or self._free_qty() > 0)):
             sellable    = self._free_qty() if self._rungs else self.qty_remaining - 1
             qty_cascade = min(max(1, math.floor(sellable * self._cascade_close_pct)),
                               sellable)
@@ -776,7 +797,11 @@ class ExitManager:
         return self._action("HOLD", 0, "")
 
     def _runner_exit_fired(self) -> bool:
-        return bool(self.tp1_hit and self._runner_exit is not None and self._runner_exit.fired)
+        # Hold-to-EOD overrides invalidation too — the user explicitly
+        # chose to ride regardless of structure. (Also gates the trail
+        # confirm-wait shortcut that reads this.)
+        return bool(not self._runner_hold_eod and self.tp1_hit
+                    and self._runner_exit is not None and self._runner_exit.fired)
 
     @property
     def runner_exit_needs_seed(self) -> bool:
@@ -1452,6 +1477,7 @@ class ExitManager:
                         sl_grace_minutes=_UNSET,
                         runner_mode: str | None = None,
                         cascade_enabled: bool | None = None,
+                        runner_hold_eod: bool | None = None,
                         sl_enabled: bool | None = None,
                         tp_enabled: bool | None = None,
                         sl_floor_enabled: bool | None = None,
@@ -1657,6 +1683,24 @@ class ExitManager:
         if cascade_enabled is not None:
             self._cascade_enabled = cascade_enabled
             changed["cascade_enabled"] = cascade_enabled
+        if runner_hold_eod is not None:
+            self._runner_hold_eod = bool(runner_hold_eod)
+            if self._runner_hold_eod:
+                # Cancel any in-flight trail/BE countdowns — the user just
+                # said hold; a pending timer must not sell into that.
+                self._trail_breach_start = None
+                self._be_grace_start = None
+            elif self.tp1_hit and self._runner_mode == "trail":
+                # Re-arm the trail from the peak premium seen so far
+                # (ratchet only ever moves up), with a fresh confirm
+                # window — if price is already below the floor, the
+                # normal 60s confirm runs before any sale.
+                self.runner_trail = max(
+                    self.runner_trail,
+                    self._peak_premium * (1 - self.profile["runner_trail_pct"]),
+                )
+                self._trail_breach_start = None
+            changed["runner_hold_eod"] = self._runner_hold_eod
         if sl_enabled is not None:
             if not sl_enabled:
                 self.hard_stop = 0.0
@@ -1757,6 +1801,7 @@ class ExitManager:
             # a client (EditExitsModal) pre-select the toggle to what's
             # actually in effect right now, not just the profile default.
             "runner_mode":         self._runner_mode,
+            "runner_hold_eod":     self._runner_hold_eod,
             "runner_floor_pct":    self._runner_floor_pct,
             "runner_exit":         self._runner_exit.to_dict() if self._runner_exit else None,
             "cascade_enabled":     self._cascade_enabled,

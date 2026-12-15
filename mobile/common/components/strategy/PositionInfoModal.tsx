@@ -62,6 +62,7 @@ export interface PositionInfoData {
   runner_mode?: 'trail' | 'be_hold' | 'none';
   runner_trail?: number;
   cascade_enabled?: boolean;
+  runner_hold_eod?: boolean;
   /** The TP ladder + live quote for stock-price ↔ premium (spec 2026-11-10 §4.6). */
   tp_ladder?: LadderRung[] | null;
   underlying_price?: number | null;
@@ -180,13 +181,14 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
   const [beGrace, setBeGrace] = useState<number>(BE_GRACE_DEFAULT);
   const [runnerMode, setRunnerMode] = useState<'trail' | 'be_hold' | 'none'>('trail');
   const [cascadeOn, setCascadeOn] = useState(true);
+  const [holdEodOn, setHoldEodOn] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [ladderEdit, setLadderEdit] = useState<LadderEditState>({ rungs: null, problem: null });
 
   const initial = useRef({
     sl: true, tp: true, stopMode: 'HARD' as 'HARD' | 'TIMER', minutes: 5 as GraceMinutes, floor: true,
     beGrace: BE_GRACE_DEFAULT as number,
-    runnerMode: 'trail' as 'trail' | 'be_hold' | 'none', cascade: true,
+    runnerMode: 'trail' as 'trail' | 'be_hold' | 'none', cascade: true, holdEod: false,
   });
 
   const wasVisibleRef = useRef(false);
@@ -209,14 +211,16 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
       setGraceMinutes(sMinutes);
       const rMode = data.runner_mode ?? 'trail';
       const rCascade = data.cascade_enabled ?? true;
+      const rHoldEod = data.runner_hold_eod ?? false;
       const rFloor = data.sl_floor_enabled ?? true;
       setRunnerMode(rMode);
       setCascadeOn(rCascade);
+      setHoldEodOn(rHoldEod);
       setFloorEnabled(rFloor);
       const rBeGrace = data.be_grace_seconds ?? BE_GRACE_DEFAULT;
       setBeGrace(rBeGrace);
       setAdvancedOpen(false);
-      initial.current = { sl, tp, stopMode: sMode, minutes: sMinutes, floor: rFloor, beGrace: rBeGrace, runnerMode: rMode, cascade: rCascade };
+      initial.current = { sl, tp, stopMode: sMode, minutes: sMinutes, floor: rFloor, beGrace: rBeGrace, runnerMode: rMode, cascade: rCascade, holdEod: rHoldEod };
     }
     wasVisibleRef.current = visible;
   }, [visible, data]);
@@ -238,7 +242,8 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
     // turned off), so its dirty check isn't gated on slOn. The breakeven
     // grace only matters while TP can still fire.
     (floorEnabled !== initial.current.floor || (tpOn && beGrace !== initial.current.beGrace)) ||
-    (canSplit && (runnerMode !== initial.current.runnerMode || cascadeOn !== initial.current.cascade));
+    (canSplit && (runnerMode !== initial.current.runnerMode || cascadeOn !== initial.current.cascade)) ||
+    holdEodOn !== initial.current.holdEod;
 
   const pctLabel = (abs: number | undefined) => {
     if (!abs || !entry) return '';
@@ -336,6 +341,7 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
     }
     if (canSplit && runnerMode !== initial.current.runnerMode) payload.runner_mode = runnerMode;
     if (canSplit && cascadeOn !== initial.current.cascade) payload.cascade_enabled = cascadeOn;
+    if (holdEodOn !== initial.current.holdEod) payload.runner_hold_eod = holdEodOn;
     if (ladder.rungs != null) payload.tp_rungs = ladder.rungs;
 
     try {
@@ -672,6 +678,15 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
                           </TouchableOpacity>
                         );
                       })}
+                    </View>
+                    <View style={s.inlineSwitchRow}>
+                      <Text style={{ color: colors.textSecondary, fontSize: 13 }}>Hold runner to EOD</Text>
+                      <Switch
+                        value={holdEodOn}
+                        onValueChange={setHoldEodOn}
+                        trackColor={{ false: colors.border, true: '#A855F766' }}
+                        thumbColor={holdEodOn ? '#A855F7' : undefined}
+                      />
                     </View>
                     <View style={s.inlineSwitchRow}>
                       <Text style={{ color: colors.textSecondary, fontSize: 13 }}>Cascade exit</Text>

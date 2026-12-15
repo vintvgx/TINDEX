@@ -36,6 +36,8 @@ export interface CurrentExits {
    *  ExitManager.to_dict(). */
   runner_mode?: 'trail' | 'be_hold' | 'none';
   cascade_enabled?: boolean;
+  /** Runner hold-to-EOD override (0.8.17) — see ExitManager.to_dict(). */
+  runner_hold_eod?: boolean;
   /** Whether the hard stop-loss / TP1+TP2 exits are currently active for
    *  this trade — see ExitManager.to_dict(). Defaults true when absent. */
   sl_enabled?: boolean;
@@ -59,6 +61,7 @@ interface Props {
     sl_grace_minutes?: number | null;
     runner_mode?: 'trail' | 'be_hold' | 'none';
     cascade_enabled?: boolean;
+    runner_hold_eod?: boolean;
     sl_enabled?: boolean;
     tp_enabled?: boolean;
   }) => Promise<void>;
@@ -115,7 +118,8 @@ export function EditExitsModal({
   // below when !canSplit rather than offering a toggle that does nothing.
   const [runnerModeVal, setRunnerModeVal] = useState<'trail' | 'be_hold' | 'none'>('trail');
   const [cascadeEnabledVal, setCascadeEnabledVal] = useState(true);
-  const initialRunnerRef = useRef<{ mode: 'trail' | 'be_hold' | 'none'; cascade: boolean }>({ mode: 'trail', cascade: true });
+  const [runnerHoldEodVal, setRunnerHoldEodVal] = useState(false);
+  const initialRunnerRef = useRef<{ mode: 'trail' | 'be_hold' | 'none'; cascade: boolean; holdEod: boolean }>({ mode: 'trail', cascade: true, holdEod: false });
 
   // SL/TP enable — lets a runner run its course (or hold into close) on an
   // already-open position, same convention as the entry-time toggle. Default
@@ -154,9 +158,11 @@ export function EditExitsModal({
       setTp2QtyVal('');
       const startRunnerMode = current.runner_mode ?? 'trail';
       const startCascade = current.cascade_enabled ?? true;
+      const startHoldEod = current.runner_hold_eod ?? false;
       setRunnerModeVal(startRunnerMode);
       setCascadeEnabledVal(startCascade);
-      initialRunnerRef.current = { mode: startRunnerMode, cascade: startCascade };
+      setRunnerHoldEodVal(startHoldEod);
+      initialRunnerRef.current = { mode: startRunnerMode, cascade: startCascade, holdEod: startHoldEod };
       const startSl = current.sl_enabled !== false;
       const startTp = current.tp_enabled !== false;
       setSlEnabledVal(startSl);
@@ -248,8 +254,10 @@ export function EditExitsModal({
     const initialRunner = initialRunnerRef.current;
     const runnerModeChanged = canSplit && runnerModeVal !== initialRunner.mode;
     const cascadeChanged = canSplit && cascadeEnabledVal !== initialRunner.cascade;
+    const holdEodChanged = runnerHoldEodVal !== initialRunner.holdEod;
     if (runnerModeChanged) payload.runner_mode = runnerModeVal;
     if (cascadeChanged) payload.cascade_enabled = cascadeEnabledVal;
+    if (holdEodChanged) payload.runner_hold_eod = runnerHoldEodVal;
 
     if (!Object.keys(payload).length) {
       Alert.alert('No changes', 'Enter at least one value to update.');
@@ -259,7 +267,7 @@ export function EditExitsModal({
     // Runner/cascade changes affect how this live position exits from here
     // on — confirm explicitly rather than letting it slip through alongside
     // an otherwise-routine stop/TP price edit.
-    if (runnerModeChanged || cascadeChanged) {
+    if (runnerModeChanged || cascadeChanged || holdEodChanged) {
       Alert.alert(
         'Change Exit Behavior?',
         `This changes how ${ticker}'s remaining runner is managed for the rest of this trade.`,
@@ -598,12 +606,13 @@ export function EditExitsModal({
           {/* Runner / Cascade — only shown once there's an actual runner to
               manage (qty_remaining > 1); see canSplit above. Placed above
               Hide This Trade, same spot the request asked for. */}
-          {canSplit && (
+          {(current.qty_remaining ?? 0) >= 1 && (
             <>
               <Text style={{ color: colors.textSecondary, fontSize: 11, fontWeight: '600', letterSpacing: 0.8, marginBottom: 10 }}>
                 RUNNER MANAGEMENT
               </Text>
               <View style={{ backgroundColor: colors.surface, borderRadius: 12, padding: 14, marginBottom: 20, borderWidth: 1, borderColor: colors.border, gap: 14 }}>
+                {canSplit && (<>
                 <View>
                   <Text style={{ color: colors.textSecondary, fontSize: 12, marginBottom: 8 }}>
                     Runner exit style — how the last contract is protected once TP1 hits.
@@ -638,6 +647,21 @@ export function EditExitsModal({
                     onValueChange={setCascadeEnabledVal}
                     trackColor={{ false: colors.border, true: '#A855F755' }}
                     thumbColor={cascadeEnabledVal ? '#A855F7' : undefined}
+                  />
+                </View>
+                </>)}
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTopWidth: canSplit ? 1 : 0, borderTopColor: colors.border, paddingTop: canSplit ? 12 : 0 }}>
+                  <View style={{ flex: 1, marginRight: 10 }}>
+                    <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>Hold Runner to EOD</Text>
+                    <Text style={{ color: colors.textSecondary, fontSize: 11, marginTop: 1 }}>
+                      After TP1, trail / cascade / breakeven stop won't sell the runner — it rides to the EOD close. Outer floor and manual sell still apply.
+                    </Text>
+                  </View>
+                  <Switch
+                    value={runnerHoldEodVal}
+                    onValueChange={setRunnerHoldEodVal}
+                    trackColor={{ false: colors.border, true: '#A855F755' }}
+                    thumbColor={runnerHoldEodVal ? '#A855F7' : undefined}
                   />
                 </View>
               </View>

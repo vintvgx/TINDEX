@@ -54,6 +54,7 @@ export interface LivePositionStaticFallback {
   runner_mode?: 'trail' | 'be_hold' | 'none';
   runner_trail?: number;
   cascade_enabled?: boolean;
+  runner_hold_eod?: boolean;
 }
 
 interface LivePositionPanelProps {
@@ -156,6 +157,7 @@ export function LivePositionPanel({
         runner_mode:   staticFallback!.runner_mode,
         runner_trail:  staticFallback!.runner_trail,
         cascade_enabled: staticFallback!.cascade_enabled,
+        runner_hold_eod: staticFallback!.runner_hold_eod,
         market_value:  (staticFallback!.mid_price ?? staticFallback!.entry_premium!) * (staticFallback!.qty_remaining ?? 0) * 100,
         ...fallbackPatch,
       }
@@ -407,6 +409,7 @@ export function LivePositionPanel({
             runner_mode: display.runner_mode,
             runner_trail: display.runner_trail,
             cascade_enabled: display.cascade_enabled,
+            runner_hold_eod: display.runner_hold_eod,
             tp_ladder: live?.tp_ladder ?? null,
             underlying_price: live?.underlying_price ?? null,
             delta: live?.delta ?? null,
