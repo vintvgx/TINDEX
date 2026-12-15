@@ -2255,7 +2255,11 @@ class ORBEngine(GateWatchMixin):
         # stale one (grace ended pre-restart, or the persisted value was
         # never cleared) is ignored and evaluate() starts fresh, which is
         # the safe direction.
-        if be_grace_start_iso and self.exit_manager.be_stop_active:
+        # Runner hold cancels the countdown — never resurrect one into a
+        # held runner (covers rows persisted before the PATCH path learned
+        # to clear be_grace_start when hold turns on, PR #139 review).
+        if (be_grace_start_iso and self.exit_manager.be_stop_active
+                and not self.exit_manager._runner_hold_eod):
             try:
                 grace_start = datetime.fromisoformat(be_grace_start_iso)
                 if grace_start.tzinfo is None:

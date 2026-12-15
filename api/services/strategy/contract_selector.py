@@ -350,6 +350,15 @@ def select_contract(
         if budget_mode:
             if fib_anchor is not None and abs(strike - fib_anchor) > _BUDGET_STRIKE_TOLERANCE:
                 continue
+            # Budget strikes must still be OTM-or-ATM vs the LIVE price
+            # (PR #139 review): the fib anchor + low delta range do NOT
+            # guarantee far-OTM once price has run past the anchor, and
+            # greeks are often absent so the delta filter can't save it.
+            # ATM is allowed (live_offset == 0) — that is the Dec 15 F1
+            # replay case budget mode exists for; ITM never is.
+            live_offset = (trigger_price - strike) if direction == "PUT" else (strike - trigger_price)
+            if live_offset < 0:
+                continue
         else:
             # offset is signed: negative = ITM. offset_min is always positive,
             # so ITM strikes (offset < 0) are automatically rejected here.
@@ -363,8 +372,8 @@ def select_contract(
             # (Nov 19 734P: 1.47 OTM vs ORL but $1.06 ITM vs the $732.94
             # live price). This is the guarantee underneath the tier bands:
             # whatever the targets say, the pick is actually OTM at the
-            # fill. Budget mode is exempt — its fib anchor + low delta
-            # range already guarantee far-OTM.
+            # fill. Budget mode applies the weaker OTM-or-ATM bound
+            # above (live_offset >= 0) instead of the $0.25 minimum.
             live_offset = (trigger_price - strike) if direction == "PUT" else (strike - trigger_price)
             if live_offset < MIN_LIVE_OTM:
                 continue
@@ -400,8 +409,18 @@ def select_contract(
             return None
         if budget_mode:
             anchor = fib_anchor if fib_anchor is not None else breakout_level
-            affordable.sort(key=lambda c: (abs(c["strike"] - anchor), c["spread_pct"]))
-            best = affordable[0]
+            # Same OTM-or-ATM bound as the strict budget filter (PR #139
+            # review): sorting affordable quotes by fib distance alone
+            # would happily buy the ITM strike nearest the anchor.
+            otm_or_atm = [c for c in affordable
+                          if ((trigger_price - c["strike"]) if direction == "PUT"
+                              else (c["strike"] - trigger_price)) >= 0]
+            if not otm_or_atm:
+                logger.warning("[ContractSelector] No affordable OTM/ATM budget contract for %s %s "
+                               "— skipping entry rather than buying ITM", ticker, direction)
+                return None
+            otm_or_atm.sort(key=lambda c: (abs(c["strike"] - anchor), c["spread_pct"]))
+            best = otm_or_atm[0]
         else:
             # Prefer the OTM side of the breakout in the trade direction, nearest the
             # money; fall back to nearest overall. Capital is sized downstream.

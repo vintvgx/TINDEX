@@ -128,7 +128,7 @@ class ExitManager:
 
         self.v2_sink      = v2_sink
 
-        self.entry_time   = datetime.now(ET)
+        self.entry_time   = self._now()
 
         self.hard_stop, self.tp1, self.tp2 = compute_exit_levels(entry_premium, profile)
 
@@ -471,7 +471,7 @@ class ExitManager:
     def evaluate(self, current_option_price: float,
                  current_underlying_price: float = None,
                  current_volume: float = None) -> dict:
-        now_et = datetime.now(ET).time()
+        now_et = self._now().time()
 
         if current_option_price is not None and current_option_price > self._peak_premium:
             self._peak_premium = current_option_price
@@ -537,10 +537,10 @@ class ExitManager:
                     self._be_grace_start = None
                     return self._action("CLOSE_ALL", self.qty_remaining, reason, current_option_price)
                 if self._be_grace_start is None:
-                    self._be_grace_start = datetime.now(ET)
+                    self._be_grace_start = self._now()
                     self._log_decision("BE_GRACE_STARTED", price=current_option_price,
                                        stop=self.hard_stop, seconds=self._be_grace_seconds)
-                if (datetime.now(ET) - self._be_grace_start).total_seconds() >= self._be_grace_seconds:
+                if (self._now() - self._be_grace_start).total_seconds() >= self._be_grace_seconds:
                     self._be_grace_start = None
                     return self._action("CLOSE_ALL", self.qty_remaining, reason, current_option_price)
                 return self._action("HOLD", 0, "BE_GRACE")
@@ -551,14 +551,14 @@ class ExitManager:
             if self._sl_grace_enabled and (stock_breach or not self.be_stop_active):
                 if not self._sl_grace_active:
                     self._sl_grace_active    = True
-                    self._sl_grace_start     = datetime.now(ET)
+                    self._sl_grace_start     = self._now()
                     self._sl_grace_down_bars = 0
                     self._log_decision("SL_GRACE_STARTED", price=current_option_price, stop=self.hard_stop,
                                        seconds=self._sl_grace_seconds, floor=self._sl_outer_floor)
                 # Back below the stop — any pending recovery confirmation is
                 # moot, since the price didn't actually hold above the line.
                 self._sl_recovery_start = None
-                elapsed = (datetime.now(ET) - self._sl_grace_start).total_seconds()
+                elapsed = (self._now() - self._sl_grace_start).total_seconds()
                 if (self._sl_grace_bars_needed > 0
                         and self._sl_grace_down_bars >= self._sl_grace_bars_needed):
                     action_type, qty = self._resolve_sl_close(reason)
@@ -576,7 +576,7 @@ class ExitManager:
             # cancel); when the window ends with price back above the stop,
             # the breach is over — hold and clear the timer.
             if (self._be_grace_start is not None
-                    and (datetime.now(ET) - self._be_grace_start).total_seconds() >= self._be_grace_seconds):
+                    and (self._now() - self._be_grace_start).total_seconds() >= self._be_grace_seconds):
                 self._log_decision("BE_GRACE_HELD", price=current_option_price, stop=self.hard_stop)
                 self._be_grace_start = None
             if self._sl_grace_active:
@@ -590,8 +590,8 @@ class ExitManager:
                     self._log_decision("SL_GRACE_CANCELLED", price=current_option_price, stop=self.hard_stop)
                 else:
                     if self._sl_recovery_start is None:
-                        self._sl_recovery_start = datetime.now(ET)
-                    recovery_elapsed = (datetime.now(ET) - self._sl_recovery_start).total_seconds()
+                        self._sl_recovery_start = self._now()
+                    recovery_elapsed = (self._now() - self._sl_recovery_start).total_seconds()
                     if recovery_elapsed >= self._sl_grace_recovery_seconds:
                         # Held above the stop continuously for the full
                         # recovery window — the bounce is real, cancel the
@@ -607,7 +607,7 @@ class ExitManager:
         if current_volume is not None:
             self.volume_buffer.append(current_volume)
 
-        secs_held = (datetime.now(ET) - self.entry_time).total_seconds()
+        secs_held = (self._now() - self.entry_time).total_seconds()
 
         if self._time_stop_armed():
             # Deadline FIRST: progress that first arrives at/after the deadline
@@ -747,8 +747,8 @@ class ExitManager:
             if (trail_armed and current_option_price <= self.runner_trail
                     and current_option_price > self.breakeven_level()):
                 if self._trail_breach_start is None:
-                    self._trail_breach_start = datetime.now(ET)
-                elapsed = (datetime.now(ET) - self._trail_breach_start).total_seconds()
+                    self._trail_breach_start = self._now()
+                elapsed = (self._now() - self._trail_breach_start).total_seconds()
                 if elapsed < self._trail_confirm_seconds:
                     # A fired runner exit sells everything now rather than
                     # waiting out a confirm window that would sell only 1.
@@ -960,6 +960,11 @@ class ExitManager:
 
     @staticmethod
     def _now() -> datetime:
+        # THE clock for every exit timer (EOD, trail/BE/SL grace, cascade,
+        # time stop). Tests replace it on the instance; production reads
+        # wall-clock ET. One clock only — a second direct datetime.now(ET)
+        # anywhere in this class reintroduces the split-clock bug class
+        # (PR #139 review: EOD guard ignored the frozen test clock).
         return datetime.now(ET)
 
     @staticmethod
@@ -1175,7 +1180,7 @@ class ExitManager:
         qty = min(r["qty"], self.qty_remaining)
         r["hit"] = True
         r["hit_premium"] = round(price, 4)
-        r["hit_at"] = datetime.now(ET).isoformat(timespec="seconds")
+        r["hit_at"] = self._now().isoformat(timespec="seconds")
         self._log_decision("TP_RUNG_HIT", rung=r["id"], premium=r.get("premium"),
                            stock_price=r.get("stock_price"), qty=qty, price=price,
                            source=r.get("source"))
@@ -1227,7 +1232,7 @@ class ExitManager:
         fired = [r for r in self._rungs if r["hit"]]
         fired_ids = {r["id"] for r in fired}
         existing = {r["id"]: r for r in self._rungs}
-        now_iso = datetime.now(ET).isoformat(timespec="seconds")
+        now_iso = self._now().isoformat(timespec="seconds")
         new: list[dict] = []
         for raw in rungs:
             if not isinstance(raw, dict):
@@ -1595,6 +1600,19 @@ class ExitManager:
                     raise ValueError(f"A stop sits below the current price (${current_underlying:.2f})")
                 if self.direction == "PUT" and sl_stock_price <= current_underlying:
                     raise ValueError(f"A stop sits above the current price (${current_underlying:.2f})")
+        # Re-enable validation runs BEFORE any mutation (PR #139 review):
+        # these raises used to sit after the runner-hold/hard-stop/etc.
+        # mutations below, so a rejected edit (e.g. {runner_hold_eod: true,
+        # sl_enabled: true} with no stop price) returned 400 while leaving
+        # trail/cascade disabled in memory and persistence unchanged.
+        if sl_enabled:
+            _stock_on = sl_stock_price is not _UNSET and sl_stock_price is not None
+            if hard_stop is None and self.hard_stop <= 0 and not _stock_on and self._sl_stock is None:
+                raise ValueError("Set a stop-loss price to re-enable Stop Loss")
+        if tp_enabled:
+            _tp_on_first = bool(tp_rungs) and self._disable_tp1_exit
+            if not _tp_on_first and tp1 is None and (self.tp1 is None or self.tp1 <= self.entry_premium):
+                raise ValueError("Set a TP1 price to re-enable Take Profit")
         # A TP line saved with tp_enabled=true turns take profit on (inline
         # exit lines §3): flip it BEFORE the lines are validated (they're
         # refused while TP is off), and back if they're rejected.

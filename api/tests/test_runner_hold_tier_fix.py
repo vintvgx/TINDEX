@@ -142,6 +142,7 @@ def _em(entry=2.22, qty=4, **over):
     em = ExitManager(entry, qty, ORB, "PUT", "15:58", profile,
                      is_zero_dte=True)
     em._now = _Clock(ET.localize(datetime(2026, 12, 15, 10, 0)))
+    em.entry_time = em._now()
     return em
 
 
@@ -186,10 +187,7 @@ def test_hold_off_rearms_trail_from_peak():
     # fresh 60s confirm, then one contract sells.
     a = _tick(em, 2.70)
     assert a["reason"] == "RUNNER_TRAIL_CONFIRMING"
-    # Trail confirm reads wall-clock ET (not the cascade _now clock) —
-    # backdate the breach start past the 60s confirm window.
-    em._trail_breach_start -= timedelta(seconds=61)
-    a = _tick(em, 2.65)
+    a = _tick(em, 2.65, advance_s=61)   # past the 60s trail confirm
     assert a["reason"] == "RUNNER_TRAIL_STOP"
     assert em.qty_remaining == 1
 
@@ -209,11 +207,6 @@ def test_hold_on_eod_close_still_fires():
     _to_runner(em)
     em.apply_overrides(runner_hold_eod=True)
     em._now.t = ET.localize(datetime(2026, 12, 15, 15, 58))
-    # evaluate() reads wall-clock ET for EOD, not _now — patch via
-    # monkeypatching datetime in the module is brittle; instead assert
-    # the EOD branch precedes every hold gate by source order + simulate
-    # with a past eod_close_time.
-    em.eod_close_time = datetime.now(ET).time().replace(hour=0, minute=0)
     a = _tick(em, 2.50)
     assert a["reason"] == "EOD_CLOSE"
 
@@ -233,3 +226,82 @@ def test_hold_survives_profile_roundtrip():
     assert profile["runner_hold_eod"] is True
     em = _em(runner_hold_eod=True)
     assert em.to_dict()["runner_hold_eod"] is True
+
+
+# ── PR #139 CodeRabbit findings ─────────────────────────────────────────
+
+def test_budget_retry_rejects_itm_only_chain():
+    # PUT trigger $733.00: every affordable strike is ITM vs live price.
+    # Budget mode must return None, never buy ITM (finding 1).
+    chain = _put_chain([(734, 1.50), (735, 1.90)])
+    profile = get_profile("TREND_RIDER")
+    budget = select_contract("SPY", "PUT", 733.00, 739.77, 735.47, {},
+                             _FakeClient(chain), profile,
+                             budget_mode=True, budget_max_ask=2.00,
+                             budget_fib_level="1.0")
+    assert budget is None
+
+
+def test_budget_retry_prefers_otm_over_nearer_itm():
+    # 734P sits nearer the fib anchor but is ITM vs trigger $733.00;
+    # the OTM 732P must win in both strict and fallback paths.
+    chain = _put_chain([(734, 1.50), (732, 1.20)])
+    profile = get_profile("TREND_RIDER")
+    budget = select_contract("SPY", "PUT", 733.00, 739.77, 735.47,
+                             {"dn_1.0": 734.0},
+                             _FakeClient(chain), profile,
+                             budget_mode=True, budget_max_ask=2.00,
+                             budget_fib_level="1.0")
+    assert budget is not None
+    assert budget["strike"] == 732.0
+
+
+def test_budget_retry_call_rejects_itm():
+    # CALL mirror: strike below trigger is ITM.
+    chain = {f"SPY261215C{int(s * 1000):08d}": _contract(a)
+             for s, a in [(732, 1.50), (731, 1.90)]}
+    profile = get_profile("TREND_RIDER")
+    budget = select_contract("SPY", "CALL", 733.00, 730.53, 724.23, {},
+                             _FakeClient(chain), profile,
+                             budget_mode=True, budget_max_ask=2.00,
+                             budget_fib_level="1.0")
+    assert budget is None
+
+
+def test_validate_before_mutate_hold_plus_sl_reenable():
+    # Finding 5 exact payload: hold on + SL re-enable with no stop price
+    # must raise AND leave hold/timers untouched.
+    em = _em()
+    _to_runner(em)
+    em.apply_overrides(sl_enabled=False)
+    assert em.hard_stop == 0.0
+    with pytest.raises(ValueError, match="stop-loss price"):
+        em.apply_overrides(runner_hold_eod=True, sl_enabled=True)
+    assert em._runner_hold_eod is False
+    # Valid hold-only request still succeeds.
+    changed = em.apply_overrides(runner_hold_eod=True)
+    assert changed["runner_hold_eod"] is True
+
+
+def test_validate_before_mutate_tp_reenable():
+    em = _em()
+    em.apply_overrides(tp_enabled=False)
+    em.tp1 = em.entry_premium  # no valid TP1 to re-enable with
+    with pytest.raises(ValueError, match="TP1 price"):
+        em.apply_overrides(runner_hold_eod=True, tp_enabled=True)
+    assert em._runner_hold_eod is False
+
+
+def test_hold_on_clears_be_countdown_and_route_persists_clear():
+    # Finding 4: in-memory clear + route persists be_grace_start=None so
+    # recovery cannot resurrect the countdown (source-level check on the
+    # PATCH path, mirroring be_grace_cancelled handling).
+    em = _em(be_grace_seconds=60)
+    _to_runner(em)
+    em._be_grace_start = em._now()
+    em.apply_overrides(runner_hold_eod=True)
+    assert em._be_grace_start is None
+    src = open(os.path.join(os.path.dirname(__file__), "..",
+                            "routes", "strategy_routes.py")).read()
+    hold_block = src.split('if "runner_hold_eod" in changed:')[1].split('if "sl_stock_price"')[0]
+    assert 'exit_overrides_patch["be_grace_start"] = None' in hold_block

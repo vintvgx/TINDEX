@@ -655,30 +655,35 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
               </>
             )}
 
-            {/* ── Runner (only when there's something to manage) ── */}
-            {canSplit && (
+            {/* ── Runner ── Mode/cascade need a split (qty > 1), but hold
+                must stay reachable on a 1-contract runner: after TP1 sells
+                one of two, the remaining contract still faces the BE stop
+                (PR #139 review). Mirrors EditExitsModal's qty >= 1 gate. */}
+            {data.qty_remaining >= 1 && (
               <>
                 <View style={[s.divider, { backgroundColor: colors.separator }]} />
                 <SectionHeader label="RUNNER" colors={colors} />
                 {editable ? (
                   <>
-                    <View style={[s.segmented, { borderColor: colors.separator }]}>
-                      {RUNNER_MODE_OPTIONS.map(({ key, label }) => {
-                        const active = runnerMode === key;
-                        return (
-                          <TouchableOpacity
-                            key={key}
-                            onPress={() => setRunnerMode(key)}
-                            activeOpacity={0.75}
-                            style={[s.segmentBtn, active && { backgroundColor: colors.text + '12' }]}
-                          >
-                            <Text style={{ fontSize: 13, fontWeight: '700', color: active ? colors.text : colors.textTertiary }}>
-                              {label}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
+                    {canSplit && (
+                      <View style={[s.segmented, { borderColor: colors.separator }]}>
+                        {RUNNER_MODE_OPTIONS.map(({ key, label }) => {
+                          const active = runnerMode === key;
+                          return (
+                            <TouchableOpacity
+                              key={key}
+                              onPress={() => setRunnerMode(key)}
+                              activeOpacity={0.75}
+                              style={[s.segmentBtn, active && { backgroundColor: colors.text + '12' }]}
+                            >
+                              <Text style={{ fontSize: 13, fontWeight: '700', color: active ? colors.text : colors.textTertiary }}>
+                                {label}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+                    )}
                     <View style={s.inlineSwitchRow}>
                       <Text style={{ color: colors.textSecondary, fontSize: 13 }}>Hold runner to EOD</Text>
                       <Switch
@@ -688,21 +693,25 @@ export function PositionInfoModal({ visible, onClose, colors, profile, data, str
                         thumbColor={holdEodOn ? '#A855F7' : undefined}
                       />
                     </View>
-                    <View style={s.inlineSwitchRow}>
-                      <Text style={{ color: colors.textSecondary, fontSize: 13 }}>Cascade exit</Text>
-                      <Switch
-                        value={cascadeOn}
-                        onValueChange={setCascadeOn}
-                        trackColor={{ false: colors.border, true: '#A855F766' }}
-                        thumbColor={cascadeOn ? '#A855F7' : undefined}
-                      />
-                    </View>
+                    {canSplit && (
+                      <View style={s.inlineSwitchRow}>
+                        <Text style={{ color: colors.textSecondary, fontSize: 13 }}>Cascade exit</Text>
+                        <Switch
+                          value={cascadeOn}
+                          onValueChange={setCascadeOn}
+                          trackColor={{ false: colors.border, true: '#A855F766' }}
+                          thumbColor={cascadeOn ? '#A855F7' : undefined}
+                        />
+                      </View>
+                    )}
                   </>
                 ) : (
                   <Text style={[s.readonlyValue, { color: colors.text }]}>
-                    {data.runner_mode === 'trail' && data.runner_trail != null
-                      ? `Trail $${data.runner_trail.toFixed(2)}`
-                      : RUNNER_MODE_LABEL[data.runner_mode ?? 'trail']}
+                    {data.runner_hold_eod
+                      ? 'Holding runner to EOD'
+                      : data.runner_mode === 'trail' && data.runner_trail != null
+                        ? `Trail $${data.runner_trail.toFixed(2)}`
+                        : RUNNER_MODE_LABEL[data.runner_mode ?? 'trail']}
                   </Text>
                 )}
               </>

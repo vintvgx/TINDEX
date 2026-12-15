@@ -1089,6 +1089,12 @@ def update_strategy_exits(strategy_id: str):
         # rebuilds the profile from — an in-memory-only hold would
         # silently re-arm the trail on the next Railway restart.
         exit_overrides_patch["runner_hold_eod"] = changed["runner_hold_eod"]
+        if changed["runner_hold_eod"]:
+            # Hold cancels the BE countdown in memory — clear the stored
+            # timestamp too, or a restart while hold is on restores it and
+            # the runner can close on the original window after hold-off
+            # instead of a fresh one (PR #139 review).
+            exit_overrides_patch["be_grace_start"] = None
     if "sl_stock_price" in changed:
         exit_overrides_patch["sl_stock_price"] = changed["sl_stock_price"]
     if "sl_floor_enabled" in changed:
