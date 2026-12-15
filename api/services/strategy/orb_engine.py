@@ -194,6 +194,29 @@ PRICE_SEEK_TOTAL_BUDGET_SEC  = 10.0  # ceiling on how long we'll wait for a fill
                                       # before cancelling and market-selling the rest
 
 
+def composite_total_from_gate(gate_snapshot: dict | None,
+                              direction: str) -> int | None:
+    """Gate composite total for the expected-move tier (0.8.06, fixed 0.8.17).
+
+    evaluate_composite_gate stores ONE compute_composite result under
+    gate["composite"] — flat: {"direction": "PUT", "total": 12, ...}.
+    The original read expected it nested by direction
+    ({"PUT": {"total": 12}}), so composite_total was ALWAYS None and the
+    selector always picked MEDIUM — LARGE/SMALL never fired (CodeRabbit
+    F2 on PR #128; live evidence Dec 15, 2026: composite +12, $1.73
+    extension, still MEDIUM contract params). Read the flat total;
+    keep the nested shape as a defensive fallback. Missing composite
+    (MUSE / no gate) stays None → MEDIUM, unchanged behavior.
+    """
+    comp = (gate_snapshot or {}).get("composite") or {}
+    total = comp.get("total")
+    if total is None:
+        side = comp.get(direction)
+        if isinstance(side, dict):
+            total = side.get("total")
+    return total
+
+
 class ORBEngine(GateWatchMixin):
     def __init__(self, config: dict = None, stream_manager=None, hub=None):
         self.config = config or STRATEGY_DEFAULTS.copy()
@@ -1490,16 +1513,15 @@ class ORBEngine(GateWatchMixin):
                                                second=0, microsecond=0)
         minutes_since_orb_close = max(0.0, (datetime.now(ET) - _orb_close).total_seconds() / 60)
 
-        # Composite total for the expected-move tier (0.8.06): the gate dict
-        # carries it under ["composite"][direction]["total"]. The MUSE /
-        # internal gate shapes don't, so read defensively — missing means
-        # MEDIUM (today's behavior). Use gate_snapshot, not the `gate`
-        # local: `gate` is only bound when the composite gate ran, but
-        # gate_snapshot is the _enter_trade parameter and is always defined
-        # (None when no gate ran, the MUSE dict for MUSE entries).
-        _comp = (gate_snapshot or {}).get("composite") or {}
-        _side = _comp.get(direction) or {}
-        composite_total = _side.get("total")
+        # Composite total for the expected-move tier (0.8.06): the gate
+        # dict carries it FLAT under ["composite"]["total"] — see
+        # composite_total_from_gate (0.8.17 F2 fix; the old nested read
+        # always yielded None → always MEDIUM). Use gate_snapshot, not
+        # the `gate` local: `gate` is only bound when the composite gate
+        # ran, but gate_snapshot is the _enter_trade parameter and is
+        # always defined (None when no gate ran, the MUSE dict for MUSE
+        # entries — both read as None → MEDIUM).
+        composite_total = composite_total_from_gate(gate_snapshot, direction)
 
         contract = select_contract(
             ticker=self.ticker,
@@ -1515,6 +1537,37 @@ class ORBEngine(GateWatchMixin):
             composite_total=composite_total,
         )
 
+        # Budget-OTM fallback on an initial None (0.8.17, CodeRabbit F1 on
+        # PR #128): standard selection can return None when no strike meets
+        # the live-OTM minimum, but a cheaper budget strike may still be
+        # affordable — the capital-guard retry below never ran because this
+        # branch returned first. Attempt budget selection here when enabled;
+        # rejection behavior is unchanged when budget mode is off.
+        budget_contract = False
+        if not contract and getattr(self, "budget_otm_mode", False):
+            _acct = self.get_account_info()
+            _bp = _acct["options_buying_power"] if _acct else 0
+            if _bp > 0:
+                logger.info(
+                    "[ORBEngine] Standard selection empty — budget OTM retry "
+                    "fib=%s max_ask=%.2f", self.otm_fib_level, _bp / 100,
+                )
+                contract = select_contract(
+                    ticker=self.ticker,
+                    direction=direction,
+                    trigger_price=trigger_price,
+                    orh=self.orh,
+                    orl=self.orl,
+                    fib_levels=self.fib_levels,
+                    data_client=self.option_client,
+                    profile=self.profile,
+                    vwap=self.session_vwap,
+                    budget_mode=True,
+                    budget_max_ask=_bp / 100,
+                    budget_fib_level=self.otm_fib_level,
+                )
+                budget_contract = contract is not None
+
         if not contract:
             logger.warning("[ORBEngine] No suitable contract found — skipping entry")
             self.debug.emit("ERROR", "Entry blocked — no suitable 0DTE contract found")
@@ -1525,6 +1578,13 @@ class ORBEngine(GateWatchMixin):
 
         qty = self.profile["qty_contracts"]
         effective_profile = self.profile  # may be replaced by budget OTM override
+        if budget_contract:
+            # Same tighter hard stop the capital-guard budget retry applies
+            # for deeper-OTM contracts (faster premium decay).
+            import copy
+            _OTM_STOP = {"1.0": 0.45, "1.618": 0.55, "2.618": 0.65}
+            effective_profile = copy.copy(self.profile)
+            effective_profile["max_loss_pct"] = _OTM_STOP.get(self.otm_fib_level, 0.45)
 
         # Capital guard: reduce qty if buying power is insufficient, skip if unaffordable
         ask = contract["ask"]
@@ -2232,7 +2292,11 @@ class ORBEngine(GateWatchMixin):
         # stale one (grace ended pre-restart, or the persisted value was
         # never cleared) is ignored and evaluate() starts fresh, which is
         # the safe direction.
-        if be_grace_start_iso and self.exit_manager.be_stop_active:
+        # Runner hold cancels the countdown — never resurrect one into a
+        # held runner (covers rows persisted before the PATCH path learned
+        # to clear be_grace_start when hold turns on, PR #139 review).
+        if (be_grace_start_iso and self.exit_manager.be_stop_active
+                and not self.exit_manager._runner_hold_eod):
             try:
                 grace_start = datetime.fromisoformat(be_grace_start_iso)
                 if grace_start.tzinfo is None:
@@ -4395,6 +4459,7 @@ class ORBEngine(GateWatchMixin):
             # the Edit sheet.
             "runner_mode":          em_state.get("runner_mode", "trail"),
             "cascade_enabled":      em_state.get("cascade_enabled", True),
+            "runner_hold_eod":      em_state.get("runner_hold_eod", False),
             # Limit sell ladder: the sheet's live Bid / Mid / Ask row, and how
             # many contracts are resting in limit sells vs still free.
             "bid":                  _bbo[0],

@@ -1008,6 +1008,11 @@ GRACE_OVERRIDE_KEYS = {
     # Cascade v2 (2026-11-01): share of the post-TP1 peak gain given back
     # before a cascade candidate opens. 0.50 default; tune on November data.
     "cascade_retrace_pct",
+    # Runner hold-to-EOD (0.8.17): per-position user override set mid-trade
+    # via PATCH exits and persisted in exit_overrides; no base profile
+    # declares it (off everywhere) — without this, get_profile() would
+    # silently drop it on the entry-time override path.
+    "runner_hold_eod",
 }
 
 

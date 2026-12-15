@@ -385,6 +385,7 @@ export interface StrategyPosition {
   be_grace_active?: boolean;
   be_grace_deadline?: string | null;
   cascade_enabled?: boolean;
+  runner_hold_eod?: boolean;
   /** Limit sell ladder: contracts resting in working limit sells / still free. */
   qty_working?: number;
   qty_available?: number;

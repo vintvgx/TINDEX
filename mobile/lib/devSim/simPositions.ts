@@ -57,6 +57,7 @@ interface SimPosition {
   useTp2: boolean;
   runnerMode: 'trail' | 'be_hold' | 'none';
   cascadeEnabled: boolean;
+  runnerHoldEod: boolean;
   slGraceMinutes: number | null;
   slOuterFloor: number | null;
   slFloorEnabled: boolean;
@@ -160,8 +161,12 @@ function tickOne(p: SimPosition) {
   if (p.qtyRemaining <= 0) return;
 
   // Protective stop: protects the WHOLE position — cancel the ladder, sell all.
+  // Runner hold-to-EOD (backend parity): post-TP1 the breakeven stop does
+  // not sell while hold is on; the outer floor still does, and the pre-TP1
+  // hard stop is unaffected.
   const floorHit = p.slFloorEnabled && p.slOuterFloor != null && p.mid <= p.slOuterFloor;
-  if ((p.slEnabled && p.mid <= p.hardStop) || floorHit) {
+  const beHeld = p.runnerHoldEod && p.beStop;
+  if ((p.slEnabled && !beHeld && p.mid <= p.hardStop) || floorHit) {
     if (p.orders.some(working)) note(p, 'stop cancels the limit sells');
     cancelAllOrders(p);
     sellQty(p, p.qtyRemaining, bid, p.beStop ? 'breakeven stop' : floorHit ? 'floor stop' : 'hard stop');
@@ -222,7 +227,7 @@ export function createSimPosition(opts: {
     sigma: VOL_SIGMA[opts.volatility ?? 'normal'],
     hardStop: r2(entry * 0.7), tp1: r2(entry * 1.3), tp2: r2(entry * 1.6),
     tp1Hit: false, tp2Hit: false, beStop: false, slEnabled: true, tpEnabled: true,
-    useTp2: qty > 2, runnerMode: 'trail', cascadeEnabled: true,
+    useTp2: qty > 2, runnerMode: 'trail', cascadeEnabled: true, runnerHoldEod: false,
     slGraceMinutes: null, slOuterFloor: null, slFloorEnabled: false, beGraceSeconds: 0,
     orders: [], realizedPnl: 0,
   };
@@ -296,6 +301,7 @@ export function simUpdateExits(id: string, patch: Record<string, unknown>) {
   if (typeof patch.sl_enabled === 'boolean') p.slEnabled = patch.sl_enabled;
   if (typeof patch.tp_enabled === 'boolean') p.tpEnabled = patch.tp_enabled;
   if (typeof patch.cascade_enabled === 'boolean') p.cascadeEnabled = patch.cascade_enabled;
+  if (typeof patch.runner_hold_eod === 'boolean') p.runnerHoldEod = patch.runner_hold_eod;
   if (patch.runner_mode) p.runnerMode = patch.runner_mode as SimPosition['runnerMode'];
   if ('sl_grace_minutes' in patch) p.slGraceMinutes = (patch.sl_grace_minutes as number | null) ?? null;
   if (num('sl_outer_floor') != null) { p.slOuterFloor = r2(num('sl_outer_floor')!); p.slFloorEnabled = true; }
@@ -356,7 +362,7 @@ function toLive(p: SimPosition): LivePriceData {
     use_tp2: p.useTp2, sl_grace_enabled: p.slGraceMinutes != null, sl_grace_minutes: p.slGraceMinutes,
     sl_enabled: p.slEnabled, tp_enabled: p.tpEnabled, sl_outer_floor: p.slOuterFloor,
     sl_floor_enabled: p.slFloorEnabled, be_grace_seconds: p.beGraceSeconds, be_grace_active: false,
-    runner_mode: p.runnerMode, cascade_enabled: p.cascadeEnabled,
+    runner_mode: p.runnerMode, cascade_enabled: p.cascadeEnabled, runner_hold_eod: p.runnerHoldEod,
     bid: bidOf(p), ask: askOf(p), qty_working: res, qty_available: p.qtyRemaining - res,
   };
 }
@@ -373,7 +379,8 @@ function toEntry(p: SimPosition): PositionEntry {
     sl_grace_enabled: live.sl_grace_enabled, sl_grace_minutes: p.slGraceMinutes,
     sl_enabled: p.slEnabled, tp_enabled: p.tpEnabled, sl_outer_floor: p.slOuterFloor,
     sl_floor_enabled: p.slFloorEnabled, be_grace_seconds: p.beGraceSeconds,
-    cascade_enabled: p.cascadeEnabled, qty_working: live.qty_working, qty_available: live.qty_available,
+    cascade_enabled: p.cascadeEnabled, runner_hold_eod: p.runnerHoldEod,
+    qty_working: live.qty_working, qty_available: live.qty_available,
   };
 }
 

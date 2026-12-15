@@ -79,6 +79,7 @@ export function PositionEditSheet({
     runner_mode: pick('runner_mode'),
     runner_trail: pick('runner_trail'),
     cascade_enabled: pick('cascade_enabled'),
+    runner_hold_eod: pick('runner_hold_eod'),
     tp_ladder: live?.tp_ladder ?? null,
     underlying_price: live?.underlying_price ?? null,
     delta: live?.delta ?? null,

@@ -73,6 +73,7 @@ function toPositionEntry(pos: ImmediatePosition): PositionEntry {
     be_grace_active:     full.be_grace_active,
     be_grace_deadline:   full.be_grace_deadline,
     cascade_enabled:     full.cascade_enabled,
+    runner_hold_eod:     full.runner_hold_eod,
   };
 }
 
@@ -241,6 +242,7 @@ export function PositionRow({
           be_grace_active:  pos.be_grace_active,
           be_grace_deadline: pos.be_grace_deadline,
           cascade_enabled:  pos.cascade_enabled,
+          runner_hold_eod:  pos.runner_hold_eod,
         }}
         streaming={connected}
         resyncing={resyncing}
