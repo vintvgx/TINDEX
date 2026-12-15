@@ -486,8 +486,10 @@ export function ChartsContent({ initialTicker, topInset, headerRightInset = 0, a
       // Stamp each payload once, when it first arrives (stale rule, §3).
       const at = receivedAtRef.current.get(raw) ?? Date.now();
       seen.set(raw, at);
+      const cdAgeS = cd ? Math.max(0, (Date.now() - cd.fetchedAt) / 1000) : null;
       const live = p === lineTrade && cd?.delta != null
-        ? { ...raw, delta: cd.delta, delta_source: 'snapshot', delta_age_s: Math.max(0, (Date.now() - cd.fetchedAt) / 1000) }
+        ? { ...raw, delta: cd.delta, delta_source: 'snapshot', delta_age_s: cdAgeS,
+            delta_conversion_eligible: cdAgeS != null && cdAgeS <= 330 }
         : raw;
       out.push({ strategyId: p.strategy_id, name: p.strategy_name ?? null, live, receivedAt: at });
     }
