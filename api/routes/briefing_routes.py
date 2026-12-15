@@ -15,6 +15,12 @@ Briefing v2 routes ("Your Book", 0.8.16) — holdings Daily + scored news.
   POST   /briefing/daily             publish a Daily (Muse key)
   GET    /briefing/daily             latest Daily (null until first one)
 
+Publish/ingest also answer under /muse (POST /muse/briefing/daily,
+POST /muse/briefing/news — same handlers, same auth). Bandit's stored
+credential only forwards /muse/* paths (authd surrogate), so without
+the aliases the Daily generator cannot reach the publish route at all.
+The app-facing /briefing/* routes stay as they are.
+
 Ingest/publish auth mirrors POST /muse/market-digest/publish: shared
 secret in MUSE_API_KEY via X-Muse-Key / Bearer. The app-facing reads
 and settings writes follow the other app routes (no per-request auth).
@@ -39,6 +45,11 @@ from services.supabase.supabase_service import get_supabase_service
 
 logger = get_logger(__name__)
 bp = Blueprint("briefing", __name__, url_prefix="/briefing")
+# Alias blueprint for the two Muse-key writes (see module docstring).
+# Routes are defined at the bottom of this module, delegating to the
+# same publish_daily / ingest_news handlers — identical auth,
+# validation, dedupe, and push routing by construction.
+muse_bp = Blueprint("briefing_muse", __name__, url_prefix="/muse/briefing")
 
 ET = pytz.timezone("America/New_York")
 _TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,10}$")
@@ -517,3 +528,17 @@ def latest_daily():
         logger.warning("[briefing] daily read failed, returning null: %s", e)
         rows = []
     return _ok(rows[0] if rows else None)
+
+
+# ── /muse aliases (publish/ingest only) ─────────────────────────────────────
+# Bandit's credential forwards /muse/* only; these delegate to the exact
+# handlers above so behavior cannot drift between the two paths.
+
+@muse_bp.route("/daily", methods=["POST"])
+def publish_daily_alias():
+    return publish_daily()
+
+
+@muse_bp.route("/news", methods=["POST"])
+def ingest_news_alias():
+    return ingest_news()

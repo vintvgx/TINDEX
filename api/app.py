@@ -73,11 +73,13 @@ from routes.muse import bp as muse_bp
 from routes.ticker_brief_routes import bp as ticker_brief_bp
 from routes.brief_routes import bp as brief_bp
 from routes.briefing_routes import bp as briefing_bp
+from routes.briefing_routes import muse_bp as briefing_muse_bp
 
 app.register_blueprint(ticker_bp)
 app.register_blueprint(ticker_brief_bp)
 app.register_blueprint(brief_bp)
 app.register_blueprint(briefing_bp)
+app.register_blueprint(briefing_muse_bp)
 app.register_blueprint(yahoo_bp)
 app.register_blueprint(monitoring_bp)
 app.register_blueprint(options_bp)

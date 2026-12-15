@@ -181,6 +181,7 @@ def env():
     briefing_routes._notifier = None
     app = Flask(__name__)
     app.register_blueprint(briefing_routes.bp)
+    app.register_blueprint(briefing_routes.muse_bp)
     with patch.object(briefing_routes, "get_supabase_service",
                       return_value=svc):
         yield app.test_client(), store
@@ -445,3 +446,59 @@ def test_daily_publish_verdict_validation(env):
         resp = publish(payload)
         assert resp.status_code == 400, payload
         assert needle in resp.get_json()["error"], payload
+
+
+# ── /muse aliases (Bandit's credential forwards /muse/* only) ───────────────
+
+def test_muse_alias_daily_publish_and_auth(env):
+    client, _ = env
+    payload = {"portfolio": {"value": 61208},
+               "holdings": [{"ticker": "IREN", "verdict": "H",
+                             "confluence": 5, "direction": "falling"}]}
+    # No key → 401, same as the original route.
+    assert client.post("/muse/briefing/daily",
+                       json={"payload": payload}).status_code == 401
+    assert client.post("/muse/briefing/daily",
+                       json={"payload": payload},
+                       headers={"X-Muse-Key": "wrong"}).status_code == 401
+    # Validation is the handler's, unchanged.
+    assert client.post("/muse/briefing/daily",
+                       json={"payload": {"holdings": {}}},
+                       headers=HEADERS).status_code == 400
+    resp = client.post("/muse/briefing/daily",
+                       json={"date": "2026-12-15", "payload": payload,
+                             "silent": True},
+                       headers=HEADERS)
+    assert resp.status_code == 200
+    assert resp.get_json()["data"]["date"] == "2026-12-15"
+    # Published through the alias, readable through the app route.
+    latest = client.get("/briefing/daily").get_json()["data"]
+    assert latest["date"] == "2026-12-15"
+    assert latest["payload"]["portfolio"]["value"] == 61208
+
+
+def test_muse_alias_news_ingest_auth_dedupe_and_push(env):
+    client, store = env
+    body = {"ticker": "IREN", "headline": "GPU financing closes",
+            "source": "PR Newswire", "score": 8, "rationale": "proof test"}
+    assert client.post("/muse/briefing/news", json=body).status_code == 401
+    assert client.post("/muse/briefing/news",
+                       json={**body, "score": 11},
+                       headers=HEADERS).status_code == 400
+    client.put("/briefing/settings", json={
+        "quiet_hours_start": "22:00", "quiet_hours_end": "22:00"})
+    with patch.object(briefing_routes, "_dispatch_push") as dispatch:
+        first = client.post("/muse/briefing/news", json=body,
+                            headers=HEADERS)
+        # Same story via the original path dedupes against the alias row.
+        second = _ingest(client)
+        third = client.post("/muse/briefing/news", json=body,
+                            headers=HEADERS)
+    assert first.status_code == 201
+    data = first.get_json()["data"]
+    assert data["outcome"] == "notified" and data["tier"] == "general"
+    assert data["item"]["notified"] is True
+    dispatch.assert_called_once()
+    assert second.get_json()["data"]["outcome"] == "duplicate"
+    assert third.get_json()["data"]["outcome"] == "duplicate"
+    assert len(store["briefing_news_items"]) == 1
