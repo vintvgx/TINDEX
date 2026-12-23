@@ -83,6 +83,18 @@ _CASCADE_EXIT_HARD_DISABLED = False
 CASCADE_CONFIRM_BARS = 2
 CASCADE_RETRACE_PCT_DEFAULT = 0.50
 
+# Automatic runner structure-hold at TP2 (0.8.18, Kareem Dec 23 2026).
+# Both TPs hitting is backward-looking — it says the move happened, not
+# that anything is left. The hold therefore needs forward-looking
+# confluence AT the TP2 fill (see decide_structure_hold): early enough
+# that 0DTE theta isn't dominant, price on the trade's side of VWAP but
+# not extended from it, composite re-scored STRONG, 9/21 EMA stack
+# aligned. Passing swaps trail/cascade/BE for structure invalidation +
+# a floor at the TP1 price; failing changes nothing.
+STRUCTURE_HOLD_CUTOFF = time(11, 30)          # TP2 fill must be <= 11:30 ET
+STRUCTURE_HOLD_VWAP_MAX_DIST_PCT = 0.35       # |price - VWAP| / VWAP, %
+STRUCTURE_HOLD_COMPOSITE_MIN = 6              # composite STRONG threshold
+
 # Sentinel distinguishing "sl_grace_minutes not provided" (leave the current
 # stop-type alone) from "sl_grace_minutes explicitly set to None" (switch to
 # Hard Stop) in ExitManager.apply_overrides — None itself is a meaningful
@@ -167,6 +179,26 @@ class ExitManager:
         # exit_overrides so a restart can't silently re-arm the trail
         # (the 2026-08-04 class of bug).
         self._runner_hold_eod = bool(profile.get("runner_hold_eod", False))
+
+        # Runner structure-hold (0.8.18): automatic, decided once at the
+        # TP2 fill by decide_structure_hold() with inputs the engine
+        # gathers (VWAP, composite re-score, EMA stack). Enabled per
+        # profile (TREND_RIDER only); _active/_floor/_decision may be
+        # restored from the exit_overrides snapshot after a restart, in
+        # which case the hold resumes without re-deciding. While active:
+        # trail/cascade/BE stop don't sell, runner technical invalidation
+        # STAYS LIVE (unlike manual hold-to-EOD), and the runner floor is
+        # the TP1 price instead of breakeven / the -50% outer floor. EOD
+        # close and a user stock stop still apply.
+        self._structure_hold_enabled = bool(profile.get("runner_structure_hold", False))
+        self._structure_hold_active = bool(
+            profile.get("runner_structure_hold_active", False)
+            and self._structure_hold_enabled)
+        _sh_floor = profile.get("runner_structure_hold_floor")
+        self._structure_hold_floor = (
+            float(_sh_floor) if _sh_floor else (self.tp1 if self._structure_hold_active else None))
+        self._structure_hold_decision = profile.get("runner_structure_hold_decision")
+        self._structure_floor_ticks = 0
 
         # Consolidation-exit was removed entirely (2026-07-29 — closed winning
         # positions too early on a normal post-TP1 pause; SL/TP1/TP2/cascade
@@ -366,7 +398,18 @@ class ExitManager:
         # cascade preserve — once structure + a second signal break, or the
         # breakout fails back into the range. See runner_exit.py.
         self._runner_exit = None
-        if profile.get("runner_exit_enabled"):
+        self._runner_exit_enabled = bool(profile.get("runner_exit_enabled"))
+        # Structure-hold (0.8.18) needs the invalidation tracker even
+        # though TREND_RIDER normally runs with it off — create it when a
+        # restored hold is already active; decide_structure_hold creates
+        # it on activation otherwise. Creating it does not arm it: arming
+        # still happens on the first post-TP1 bar (on_runner_bar), and
+        # _runner_exit_fired only sells while tp1_hit — but note a
+        # structure-hold-enabled trade whose TP2 decision FAILS now has a
+        # live invalidation exit it didn't have before. That is deliberate
+        # only while the hold is active, so _runner_exit_fired gates on
+        # runner_exit_enabled OR structure-hold-active (see there).
+        if profile.get("runner_exit_enabled") or self._structure_hold_active:
             self._runner_exit = RunnerInvalidation(
                 direction, fib_levels.get("orh"), fib_levels.get("orl"),
                 buffer_pct=profile.get("runner_exit_buffer_pct", 0.05),
@@ -468,6 +511,107 @@ class ExitManager:
         self._sl_grace_down_bars = 0
         self._sl_recovery_start  = None
 
+    def decide_structure_hold(self, *, now_et: datetime,
+                              underlying: float | None,
+                              vwap: float | None,
+                              composite_total: int | None,
+                              composite_tier: str | None,
+                              ema9: float | None,
+                              ema21: float | None,
+                              activate: bool = True) -> dict:
+        """Judge the automatic runner structure-hold at the TP2 fill
+        (0.8.18). Called once per trade by the engine, which gathers the
+        inputs it genuinely has at that moment; anything unavailable is
+        passed as None and judged honestly — missing VWAP/composite FAILS
+        (cannot verify confluence), missing EMA stack is skipped (logged
+        as null) since the engine may not have 21 session bars yet.
+
+        ALL of: TP2 fill <= 11:30 ET; underlying on the trade's side of
+        VWAP; |distance from VWAP| <= 0.35% (not extended); composite
+        re-scored at TP2 >= +6 (STRONG); 9/21 EMA stack aligned when
+        available. Pass + activate -> structure-hold: trail/cascade/BE
+        off, invalidation live, floor at TP1. Fail -> nothing changes.
+
+        Every decision is logged with all inputs and per-condition
+        results ([EXIT_DECISION] RUNNER_STRUCTURE_HOLD_DECISION) so the
+        rule can be judged after ~20 TP2 hits. Returns the decision dict
+        (also stored for to_dict / exit_overrides persistence)."""
+        call = self.direction == "CALL"
+        fill_time = now_et.time()
+        time_ok = fill_time <= STRUCTURE_HOLD_CUTOFF
+        if underlying is not None and vwap:
+            vwap_side_ok = underlying > vwap if call else underlying < vwap
+            vwap_dist_pct = abs(underlying - vwap) / vwap * 100
+            vwap_dist_ok = vwap_dist_pct <= STRUCTURE_HOLD_VWAP_MAX_DIST_PCT
+        else:
+            vwap_side_ok, vwap_dist_pct, vwap_dist_ok = False, None, False
+        composite_ok = (composite_total is not None
+                        and composite_total >= STRUCTURE_HOLD_COMPOSITE_MIN)
+        if ema9 is not None and ema21 is not None:
+            ema_ok = ema9 > ema21 if call else ema9 < ema21
+        else:
+            ema_ok = None  # unavailable — skipped, not faked
+        conditions = {
+            "time_le_1130": time_ok,
+            "vwap_side": vwap_side_ok,
+            "vwap_distance_le_035pct": vwap_dist_ok,
+            "composite_strong": composite_ok,
+            "ema_stack": ema_ok,
+        }
+        passed = bool(self._structure_hold_enabled and self.qty_remaining >= 1
+                      and time_ok and vwap_side_ok and vwap_dist_ok
+                      and composite_ok and ema_ok is not False)
+        decision = {
+            "decided_at": now_et.isoformat(timespec="seconds"),
+            "direction": self.direction,
+            "enabled": self._structure_hold_enabled,
+            "qty_remaining": self.qty_remaining,
+            "underlying": round(underlying, 4) if underlying is not None else None,
+            "vwap": round(vwap, 4) if vwap else None,
+            "vwap_distance_pct": (round(vwap_dist_pct, 4)
+                                  if vwap_dist_pct is not None else None),
+            "composite_total": composite_total,
+            "composite_tier": composite_tier,
+            "ema9": round(ema9, 4) if ema9 is not None else None,
+            "ema21": round(ema21, 4) if ema21 is not None else None,
+            "conditions": conditions,
+            "passed": passed,
+            "activated": bool(passed and activate),
+            "floor": round(self.tp1, 4) if passed else None,
+            "tp1": round(self.tp1, 4),
+            "tp2": round(self.tp2, 4),
+            "entry_premium": round(self.entry_premium, 4),
+        }
+        self._structure_hold_decision = decision
+        self._log_decision("RUNNER_STRUCTURE_HOLD_DECISION", **decision)
+        if decision["activated"]:
+            self._activate_structure_hold()
+        return decision
+
+    def _activate_structure_hold(self) -> None:
+        """Enter structure-hold: floor at TP1, invalidation armed, and any
+        in-flight trail/BE/cascade countdown cancelled so a pending timer
+        can't sell into the hold."""
+        self._structure_hold_active = True
+        self._structure_hold_floor = self.tp1
+        self._structure_floor_ticks = 0
+        self._trail_breach_start = None
+        self._be_grace_start = None
+        self._cascade_candidate = None
+        self._cascade_fire_pending = False
+        if self._runner_exit is None:
+            self._runner_exit = RunnerInvalidation(
+                self.direction, self.orh, self.orl,
+                buffer_pct=self.profile.get("runner_exit_buffer_pct", 0.05),
+                bar=self.profile.get("runner_exit_bar", "1m"),
+            )
+        # Arm now (TP1 already hit); the engine seeds swing/RSI history
+        # from hub bars on the next bar feed (runner_exit_needs_seed).
+        self._runner_exit.arm()
+        self._log_decision("RUNNER_STRUCTURE_HOLD_ACTIVE",
+                           floor=self._structure_hold_floor,
+                           qty_remaining=self.qty_remaining)
+
     def evaluate(self, current_option_price: float,
                  current_underlying_price: float = None,
                  current_volume: float = None) -> dict:
@@ -491,6 +635,25 @@ class ExitManager:
             return self._action("CLOSE_ALL", self.qty_remaining, "HARD_STOP_FLOOR",
                                 current_option_price)
 
+        # Structure-hold floor (0.8.18): while the automatic hold is
+        # active the runner's protection is the TP1 price, not breakeven
+        # or the -50% outer floor above. Same confirm-tick count as the
+        # premium stop (one bad quote doesn't sell the runner), but no
+        # grace window — TP1 is already banked profit, the floor exists
+        # to keep the runner's share of it. EOD close above still wins.
+        if self._structure_hold_active and self._structure_hold_floor is not None:
+            if current_option_price <= self._structure_hold_floor:
+                self._structure_floor_ticks += 1
+                if self._structure_floor_ticks < self._sl_ticks_needed:
+                    return self._action("HOLD", 0, "STRUCTURE_FLOOR_CONFIRMING")
+                self._log_decision("RUNNER_STRUCTURE_FLOOR_FIRE",
+                                   price=current_option_price,
+                                   floor=self._structure_hold_floor,
+                                   qty_remaining=self.qty_remaining)
+                return self._action("CLOSE_ALL", self.qty_remaining,
+                                    "RUNNER_STRUCTURE_FLOOR", current_option_price)
+            self._structure_floor_ticks = 0
+
         # Premium-based stop. Before TP1: hard stop at entry × (1 - max_loss_pct).
         # After TP1: hard_stop is moved to entry_premium (breakeven), so the same
         # check doubles as the BE stop — labeled correctly for analytics.
@@ -510,13 +673,16 @@ class ExitManager:
         # move updates hard_stop but never makes it live over a user's stock
         # stop. With no stock stop this is exactly the old test.
         stock_breach = self._sl_stock is not None and self._sl_stock_bars >= max(1, self._sl_ticks_needed)
-        # Runner hold-to-EOD: the post-TP1 breakeven stop does not sell the
-        # runner while hold is on (pre-TP1 hard stop unaffected — be_stop_
-        # active is False then). A user stock stop stays live: it is an
-        # explicit level the user set, separate from runner management.
+        # Runner hold-to-EOD / structure-hold: the post-TP1 breakeven stop
+        # does not sell the runner while either hold is on (pre-TP1 hard
+        # stop unaffected — be_stop_active is False then; structure-hold
+        # has its own TP1 floor above). A user stock stop stays live: it
+        # is an explicit level the user set, separate from runner mgmt.
         premium_breach = (self._sl_stock is None
                           and current_option_price <= self.hard_stop
-                          and not (self._runner_hold_eod and self.be_stop_active))
+                          and not ((self._runner_hold_eod
+                                    or self._structure_hold_active)
+                                   and self.be_stop_active))
         if (stock_breach or premium_breach) and not (self._sl_override_consumed and not self.be_stop_active):
             if not stock_breach:
                 self._sl_ticks += 1
@@ -722,7 +888,7 @@ class ExitManager:
         # contract, so it must not gate it, and the ratchet keeps updating
         # from the peak. (The cascade still never sells the last contract.)
         if (not _RUNNER_TRAIL_HARD_DISABLED and self._runner_mode == "trail"
-                and not self._runner_hold_eod
+                and not self._runner_hold_eod and not self._structure_hold_active
                 and self.tp1_hit and self.qty_remaining >= 1
                 and (not self._rungs or self.qty_remaining == 1 or self._free_qty() > 0)):
             new_trail = current_option_price * (1 - self.profile["runner_trail_pct"])
@@ -779,7 +945,8 @@ class ExitManager:
         # closes it in full — see _use_tp2 above), so "manage your own runner,
         # or let the stop handle it" already holds for both the single-contract
         # case and the runner of any multi-contract trade.
-        if (not self._runner_hold_eod and self._cascade_fire_pending
+        if (not self._runner_hold_eod and not self._structure_hold_active
+                and self._cascade_fire_pending
                 and self._cascade_active() and (not self._rungs or self._free_qty() > 0)):
             sellable    = self._free_qty() if self._rungs else self.qty_remaining - 1
             qty_cascade = min(max(1, math.floor(sellable * self._cascade_close_pct)),
@@ -797,10 +964,15 @@ class ExitManager:
         return self._action("HOLD", 0, "")
 
     def _runner_exit_fired(self) -> bool:
-        # Hold-to-EOD overrides invalidation too — the user explicitly
-        # chose to ride regardless of structure. (Also gates the trail
-        # confirm-wait shortcut that reads this.)
+        # Manual hold-to-EOD overrides invalidation too — the user
+        # explicitly chose to ride regardless of structure. (Also gates
+        # the trail confirm-wait shortcut that reads this.) Structure-
+        # hold is the opposite: invalidation is its whole point, so it
+        # stays live — but only while the hold is active or the profile
+        # enabled invalidation outright; a tracker created for a hold
+        # that was later overridden must not keep selling on its own.
         return bool(not self._runner_hold_eod and self.tp1_hit
+                    and (self._runner_exit_enabled or self._structure_hold_active)
                     and self._runner_exit is not None and self._runner_exit.fired)
 
     @property
@@ -1708,6 +1880,14 @@ class ExitManager:
                 # said hold; a pending timer must not sell into that.
                 self._trail_breach_start = None
                 self._be_grace_start = None
+                # Manual hold supersedes the automatic structure-hold
+                # (0.8.18): "ride regardless" also means no TP1 floor and
+                # no invalidation. Turning manual hold back off does not
+                # resurrect the structure-hold — trail/BE resume instead.
+                if self._structure_hold_active:
+                    self._structure_hold_active = False
+                    self._log_decision("RUNNER_STRUCTURE_HOLD_OVERRIDDEN",
+                                       floor=self._structure_hold_floor)
             elif self.tp1_hit and self._runner_mode == "trail":
                 # Re-arm the trail from the peak premium seen so far
                 # (ratchet only ever moves up), with a fresh confirm
@@ -1820,6 +2000,15 @@ class ExitManager:
             # actually in effect right now, not just the profile default.
             "runner_mode":         self._runner_mode,
             "runner_hold_eod":     self._runner_hold_eod,
+            # Automatic structure-hold (0.8.18): config, live state, and
+            # the full TP2 decision record for judging the rule later.
+            "runner_structure_hold": {
+                "enabled":  self._structure_hold_enabled,
+                "active":   self._structure_hold_active,
+                "floor":    (round(self._structure_hold_floor, 4)
+                             if self._structure_hold_floor is not None else None),
+                "decision": self._structure_hold_decision,
+            },
             "runner_floor_pct":    self._runner_floor_pct,
             "runner_exit":         self._runner_exit.to_dict() if self._runner_exit else None,
             "cascade_enabled":     self._cascade_enabled,
