@@ -23,9 +23,25 @@ Paper and live are separate books: state is keyed by `paper`, so a
 paper halt never blocks a live entry (or vice versa) — the same
 isolation rule as `_find_ticker_conflict` (2026-07-30 incident).
 
-In-process only, like the per-engine session state it replaces as the
-primary control: a process restart resets the day P&L to $0. Seeding
-from the trades table on restart is a follow-up, not this PR.
+After-loss done-for-day (0.8.18, Kareem Dec 23 2026): the first trade
+that FULLY closes with net realized P&L < 0 (net across all of that
+trade's legs — not per-leg, not day-net) latches the account done for
+the session: no new entries from any strategy in that book, no
+composite/STRONG exception. Dec 14 backtest on 38 paper trades:
+after-loss re-entries were the biggest leak (7 trades, 1W, -$930);
+ending the day after a loss would have saved +$899, PF 1.60 -> 2.33,
+and a >=+10 exception did not help. A winning or breakeven close never
+latches; a trade that banked TP1 and then BE-stops net positive does
+not latch. Open positions are unaffected — exits keep managing.
+
+State is in-process, but boot seeding (seed_from_closed_trades, called
+from recover_open_positions) rebuilds today's caps + latch from the
+orb_trades rows already closed today, so a mid-day Railway restart no
+longer silently re-arms entries after a loss. Residual gap: partial
+legs banked by a trade that is still OPEN at restart are not in the
+seed (its row has no exit_time yet), so the seeded day P&L can
+understate realized profit/loss until that trade closes — at which
+point record_pnl/record_trade_close see its full net in-process.
 """
 
 import threading
@@ -60,9 +76,12 @@ HALTED = "HALTED"
 _STRICTNESS = {NORMAL: 0, CONFIRMATION: 1, HALTED: 2}
 
 _lock = threading.Lock()
-# paper (bool) -> {"date": date, "realized_pnl": float, "mode": str}
+# paper (bool) -> {"date": date, "realized_pnl": float, "mode": str,
+#                  "after_loss_done": bool, "after_loss_pnl": float|None}
 # "mode" is the strictest mode reached today (latched — see record_pnl);
 # "realized_pnl" is the running day total, kept for reporting.
+# "after_loss_done" latches on the first net-losing full close of the
+# session (see record_trade_close); "after_loss_pnl" is that trade's net.
 _STATE: dict[bool, dict] = {}
 
 
@@ -75,7 +94,8 @@ def _state_for(paper: bool, today) -> dict:
     The reset clears BOTH the day P&L and the latched mode."""
     rec = _STATE.get(paper)
     if rec is None or rec["date"] != today:
-        rec = {"date": today, "realized_pnl": 0.0, "mode": NORMAL}
+        rec = {"date": today, "realized_pnl": 0.0, "mode": NORMAL,
+               "after_loss_done": False, "after_loss_pnl": None}
         _STATE[paper] = rec
     return rec
 
@@ -120,6 +140,66 @@ def record_pnl(paper: bool, pnl: float, today=None) -> str:
         if _STRICTNESS[new_mode] > _STRICTNESS[rec["mode"]]:
             rec["mode"] = new_mode
         return rec["mode"]
+
+
+def after_loss_latched(paper: bool, today=None) -> bool:
+    """True once a trade has fully closed net-negative today in this
+    book: no new entries for the rest of the session (0.8.18)."""
+    with _lock:
+        return bool(_state_for(paper, today or _today())["after_loss_done"])
+
+
+def record_trade_close(paper: bool, net_pnl: float, today=None) -> bool:
+    """Record one trade's FULL close at its net realized P&L across all
+    legs. Latches after-loss done-for-day iff net_pnl < 0. Returns True
+    only when this close newly set the latch (so the caller logs /
+    notifies once, not on every later losing close). Winning and
+    breakeven closes never latch and never clear an existing latch."""
+    with _lock:
+        rec = _state_for(paper, today or _today())
+        if net_pnl < 0 and not rec["after_loss_done"]:
+            rec["after_loss_done"] = True
+            rec["after_loss_pnl"] = float(net_pnl)
+            return True
+        return False
+
+
+def seed_from_closed_trades(rows, today=None) -> dict:
+    """Boot seeding from today's orb_trades rows (0.8.18): rebuild each
+    book's realized day P&L, cap mode, and after-loss latch from trades
+    already FULLY closed today (exit_time set; row pnl is the trade's
+    cumulative net across legs — see TradeLogger.log_exit). Open rows
+    are ignored: their banked partial legs are not seeded (see module
+    docstring). Sets state outright rather than adding, so calling it
+    once at boot — before any in-process P&L exists — is the contract;
+    a second call with the same rows is a no-op in effect. Returns a
+    per-book summary for the boot log."""
+    today = today or _today()
+    summary = {}
+    with _lock:
+        for paper in (True, False):
+            rec = _state_for(paper, today)
+            closed = [r for r in rows
+                      if bool(r.get("paper_mode")) == paper and r.get("exit_time")]
+            if not closed:
+                continue
+            total = sum(float(r.get("pnl") or 0.0) for r in closed)
+            rec["realized_pnl"] = total
+            seeded_mode = mode_for_pnl(total)
+            if _STRICTNESS[seeded_mode] > _STRICTNESS[rec["mode"]]:
+                rec["mode"] = seeded_mode
+            losers = [float(r.get("pnl") or 0.0) for r in closed
+                      if float(r.get("pnl") or 0.0) < 0]
+            if losers and not rec["after_loss_done"]:
+                rec["after_loss_done"] = True
+                rec["after_loss_pnl"] = losers[0]
+            summary["paper" if paper else "live"] = {
+                "closed_trades": len(closed),
+                "realized_pnl": round(total, 2),
+                "mode": rec["mode"],
+                "after_loss_done": rec["after_loss_done"],
+            }
+    return summary
 
 
 def reset_for_tests() -> None:

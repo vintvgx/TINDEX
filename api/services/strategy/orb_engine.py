@@ -1412,6 +1412,23 @@ class ORBEngine(GateWatchMixin):
             )
             return
 
+        # After-loss done-for-day (0.8.18): a trade in this book already
+        # fully closed net-negative today — no new entries from any
+        # strategy, no composite/STRONG exception (Dec 14 backtest).
+        # This choke point covers fresh ORB breakouts, gate-watch
+        # auto-enter/re-arm (both call _enter_trade), and MUSE reversal
+        # entries (_muse_on_bar calls _enter_trade); deferred pending
+        # confirmations are re-checked in _execute_entry. Exits are
+        # untouched — open positions keep being managed.
+        if account_risk.after_loss_latched(self.paper):
+            self.debug.emit(
+                "WARN",
+                "Entry blocked — after-loss done-for-day: a trade in this "
+                f"{'paper' if self.paper else 'live'} account already closed "
+                "net-negative today. No new entries this session.",
+            )
+            return
+
         if self._check_reentry_cooldown(direction):
             cooldown_min = self.profile.get("re_entry_cooldown_min", 45)
             last = self._last_loss_by_direction.get(direction, {})
@@ -1909,6 +1926,21 @@ class ORBEngine(GateWatchMixin):
                         "No order submitted.",
                     )
                     raise RuntimeError("account daily loss limit reached — entry blocked")
+                # After-loss done-for-day (0.8.18), same deferred-path
+                # reasoning as the HALTED re-check above: a pending
+                # confirmation created before another strategy's losing
+                # close must not enter after the latch sets — user
+                # approval of the card included. Manual trades and
+                # prefilled orders keep the HALTED exemption (an explicit
+                # user order / already-filled post-fill setup).
+                if not manual and account_risk.after_loss_latched(self.paper):
+                    self.debug.emit(
+                        "WARN",
+                        "Entry blocked — after-loss done-for-day: a trade in "
+                        f"this {'paper' if self.paper else 'live'} account "
+                        "already closed net-negative today. No order submitted.",
+                    )
+                    raise RuntimeError("after-loss done-for-day — entry blocked")
                 order_req = MarketOrderRequest(
                     symbol=contract["symbol"],
                     qty=qty,
@@ -2777,6 +2809,15 @@ class ORBEngine(GateWatchMixin):
         if bounds_reason:
             self.debug.emit("INFO",
                 f"Auto-enter blocked — {bounds_reason} — expiring "
+                f"{pc['direction']} {pc['contract_symbol']}")
+            self._resolve_pending("EXPIRED")
+            return False
+        # After-loss done-for-day (0.8.18): the latch never re-opens this
+        # session, so expire the confirmation instead of leaving it to
+        # re-check every bar (and _execute_entry would refuse it anyway).
+        if account_risk.after_loss_latched(self.paper):
+            self.debug.emit("INFO",
+                "Auto-enter blocked — after-loss done-for-day — expiring "
                 f"{pc['direction']} {pc['contract_symbol']}")
             self._resolve_pending("EXPIRED")
             return False
@@ -3672,7 +3713,24 @@ class ORBEngine(GateWatchMixin):
                 f"hard cap ${account_risk.ACCOUNT_HARD_CAP_PNL:.0f}).",
             )
 
+        _after_loss_newly_latched = False
         if closing_all:
+            # After-loss done-for-day (0.8.18): judge the trade on its NET
+            # across every leg (_cum_pnl), not this final leg and not the
+            # day total — a TP1-banked trade BE-stopping net positive does
+            # not latch; any net-negative full close ends entries for this
+            # book today. Notify once, when the latch first sets (below).
+            _after_loss_newly_latched = account_risk.record_trade_close(
+                self.paper, _cum_pnl)
+            if _after_loss_newly_latched:
+                self.debug.emit(
+                    "WARN",
+                    f"After-loss done-for-day latched — {contract_snapshot} "
+                    f"closed net ${_cum_pnl:.0f} across {self._active_trade_legs} "
+                    f"leg(s). No new entries in this "
+                    f"{'paper' if self.paper else 'live'} account this session; "
+                    "open positions keep their exits.",
+                )
             # Full close: record a direction-specific loss for re-entry cooldown,
             # then check whether the daily loss limit has now been breached.
             if self._active_trade_pnl < 0 and direction_snapshot:
@@ -3774,6 +3832,13 @@ class ORBEngine(GateWatchMixin):
                     paper_mode=self.paper,
                     strategy_id=self.strategy_id,
                     trade_id=self.active_trade_id,
+                )
+            if _after_loss_newly_latched:
+                self.notifier.notify_after_loss_done(
+                    ticker=self.ticker,
+                    strategy_label=self.strategy_name or self.profile_key,
+                    net_pnl=_cum_pnl,
+                    paper_mode=self.paper,
                 )
         except Exception as e:
             logger.error("[ORBEngine] Exit notify failed: %s", e)
@@ -5354,6 +5419,7 @@ class ORBEngine(GateWatchMixin):
             "session_halted":             self._session_halted,
             "account_day_pnl":            round(account_risk.realized_pnl(self.paper), 2),
             "account_mode":                account_risk.mode(self.paper),
+            "after_loss_done":             account_risk.after_loss_latched(self.paper),
             "daily_loss_limit":           self.profile.get("daily_loss_limit", 0),
             "re_entry_cooldown_min":      self.profile.get("re_entry_cooldown_min", 45),
             "gate_watch":                 self.gate_watch_public(),

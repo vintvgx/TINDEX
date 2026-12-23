@@ -288,6 +288,26 @@ def recover_open_positions():
     contract that no longer exists, making every UI poll return active=False
     and the position invisible on every screen (Home, Live Positions, Strategy).
     """
+    # Seed account risk state (daily loss caps + after-loss done-for-day
+    # latch, 0.8.18) from today's already-closed trades BEFORE anything
+    # can enter: both are in-process latches, so without this a mid-day
+    # restart would silently re-arm entries after a losing close.
+    # Best-effort like the reconcile below — a seed failure must not
+    # block position recovery, but it is logged loudly because the
+    # caps/latch then start from zero.
+    try:
+        from services.strategy import account_risk as _account_risk
+        _today_et = datetime.now(_account_risk.ET).date()
+        _seed = _account_risk.seed_from_closed_trades(
+            logger_svc.get_trades(limit=500, trade_date=_today_et.isoformat()),
+            today=_today_et)
+        if _seed:
+            logger.warning("[strategy] Account risk seeded from today's closed "
+                           "trades: %s", _seed)
+    except Exception as e:
+        logger.error("[strategy] Account risk boot seed FAILED (%s) — daily "
+                     "loss caps and after-loss latch start from zero today", e)
+
     # Close expired-option rows first so they don't appear in get_open_trades()
     # and never trigger an unnecessary broker lookup below.
     try:
