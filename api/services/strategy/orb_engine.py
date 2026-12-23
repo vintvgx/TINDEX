@@ -3758,6 +3758,20 @@ class ORBEngine(GateWatchMixin):
 
             self._active_trade_pnl = 0.0  # reset for next trade
 
+        # Automatic runner structure-hold (0.8.18): judged once, at the
+        # TP2 FILL (here, not at the evaluate() tick that requested the
+        # priced exit), only when a runner actually remains. Never
+        # breaks the exit flow — any failure leaves trail/BE/cascade.
+        if reason == "TP2" and not closing_all:
+            try:
+                self._maybe_structure_hold_at_tp2(direction_snapshot, current_price)
+            except Exception as e:
+                logger.error("[ORBEngine] structure-hold decision failed: %s", e,
+                             exc_info=True)
+                self.debug.emit("ERROR",
+                                f"Runner structure-hold decision failed ({e}) — "
+                                "runner stays on trail/BE/cascade")
+
         try:
             self.logger.log_exit(
                 contract_symbol=contract_snapshot,
@@ -3843,6 +3857,95 @@ class ORBEngine(GateWatchMixin):
         except Exception as e:
             logger.error("[ORBEngine] Exit notify failed: %s", e)
             self.debug.emit("ERROR", f"Exit notify failed: {e}")
+
+    # ── Runner structure-hold at TP2 (0.8.18) ─────────────────────────────
+
+    @staticmethod
+    def _ema_last(values: list, span: int) -> float | None:
+        """Last EMA(span) of closes, seeded with the first value (same
+        adjust=False convention as composite_technicals.ema). None when
+        fewer than `span` values — not enough session to judge a stack."""
+        if len(values) < span:
+            return None
+        k = 2 / (span + 1)
+        ema = float(values[0])
+        for v in values[1:]:
+            ema = float(v) * k + ema * (1 - k)
+        return ema
+
+    def _maybe_structure_hold_at_tp2(self, direction: str, current_price: float):
+        """Gather TP2-fill inputs and let ExitManager judge the automatic
+        structure-hold. Inputs are only what the engine genuinely has:
+        live session VWAP (hub status), composite re-scored through the
+        existing gate machinery (quiet, confirmation_mode=False so the
+        plain STRONG >= +6 bar applies even if the account is in
+        confirmation mode), and the 9/21 EMA stack from today's hub 1-min
+        closes. Anything unavailable is passed as None and judged
+        honestly by decide_structure_hold. The full decision is debug-
+        logged and persisted into exit_overrides so a restart restores
+        an active hold and the rule can be judged after ~20 TP2 hits."""
+        em = self.exit_manager
+        if (em is None or not em._structure_hold_enabled
+                or em.qty_remaining < 1
+                or em._structure_hold_decision is not None):
+            return
+        underlying = current_price or self._last_underlying_price
+        vwap = self._live_session_vwap()
+
+        composite_total = composite_tier = None
+        if underlying:
+            _ok, _needs_confirm, gate = self._check_technicals_gate(
+                direction, underlying, [], mode="composite",
+                notify=False, quiet=True, confirmation_mode=False)
+            if gate:
+                composite_total = composite_total_from_gate(gate, direction)
+                composite_tier = (gate.get("composite") or {}).get("tier")
+
+        ema9 = ema21 = None
+        try:
+            today = datetime.now(ET).date()
+            closes = [b.close for b in self._hub.get_recent_bars(self.ticker)
+                      if getattr(b, "close", None) is not None
+                      and getattr(b, "ts", None) is not None
+                      and b.ts.date() == today]
+            ema9 = self._ema_last(closes, 9)
+            ema21 = self._ema_last(closes, 21)
+        except Exception:
+            ema9 = ema21 = None  # unavailable — decision logs it as skipped
+
+        # A manual hold-to-EOD already chosen by the user wins: still
+        # evaluate + log the confluence, but never activate over it.
+        decision = em.decide_structure_hold(
+            now_et=datetime.now(ET),
+            underlying=underlying, vwap=vwap,
+            composite_total=composite_total, composite_tier=composite_tier,
+            ema9=ema9, ema21=ema21,
+            activate=not em._runner_hold_eod,
+        )
+        failed = [k for k, v in decision["conditions"].items() if v is False]
+        self.debug.emit(
+            "SUCCESS" if decision["activated"] else "INFO",
+            f"Runner structure-hold at TP2: "
+            f"{'ACTIVE — floor $' + format(decision['floor'], '.2f') + ' (TP1), invalidation live' if decision['activated'] else 'not taken' + (' (manual hold-to-EOD on)' if decision['passed'] else ' — failed: ' + ', '.join(failed))} "
+            f"[composite {composite_total} {composite_tier}, "
+            f"VWAP dist {decision['vwap_distance_pct']}%, "
+            f"EMA9/21 {decision['ema9']}/{decision['ema21']}, "
+            f"qty_remaining {em.qty_remaining}]",
+            {"structure_hold_decision": decision},
+        )
+        if self.active_trade_id:
+            try:
+                self.logger.update_exit_levels(
+                    self.active_trade_id,
+                    exit_overrides_patch={
+                        "runner_structure_hold_active": em._structure_hold_active,
+                        "runner_structure_hold_floor": em._structure_hold_floor,
+                        "runner_structure_hold_decision": decision,
+                    },
+                )
+            except Exception as e:
+                logger.warning("[ORBEngine] structure-hold persist failed "
+                               "(non-fatal, in-memory hold stands): %s", e)
 
     # ── Limit sell ladder (resting DAY limit sells — limit_order_tracker.py) ──
 
