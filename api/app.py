@@ -381,6 +381,15 @@ try:
     except Exception as _expiry_boot_err:
         logger.warning("[App] Expiry reminder job scheduling failed: %s", _expiry_boot_err)
 
+    # Road to $100K: once-per-business-day Robinhood balance snapshot
+    # (16:15 ET; holidays/partial data keep the last dated value).
+    try:
+        from services.strategy.scheduler import schedule_goal_balance_snapshot as _schedule_goal_snapshot
+        _schedule_goal_snapshot()
+        logger.info("[App] Goal balance snapshot job scheduled at boot")
+    except Exception as _goal_snapshot_boot_err:
+        logger.warning("[App] Goal snapshot scheduling failed: %s", _goal_snapshot_boot_err)
+
     # Chart-history warm-up (polling audit B4): the history cache is
     # in-process, so refill it after a deploy and before each open.
     try:

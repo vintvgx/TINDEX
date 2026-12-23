@@ -8,11 +8,12 @@ import { router, useLocalSearchParams } from 'expo-router';
 import { useThemeColors } from '@/lib/useColorScheme';
 import {
   useAddTrackedName, useBriefingDaily, useBriefingNews, useBriefingSettings,
-  useRemoveTrackedName, useTrackedNames, useUpdateBriefingSettings,
+  useGoalBalances, useRemoveTrackedName, useTrackedNames,
+  useUpdateBriefingSettings, useUpdateGoalBalances,
 } from '@/hooks/queries/brief/useBriefingV2';
 import type {
   BriefingCheckpoint, BriefingDailyItem, BriefingHolding, BriefingNewsItem,
-  BriefingSwapWatch, TrackedNameKind,
+  BriefingSwapWatch, GoalAccount, GoalBalances, TrackedNameKind,
 } from '@/common/types/briefing';
 
 interface Props {
@@ -51,6 +52,7 @@ export default function BriefingScreen({ embedded = false }: Props) {
   const scrollRef = useRef<ScrollView>(null);
 
   const daily = useBriefingDaily();
+  const goalBalances = useGoalBalances();
   const news = useBriefingNews();
   const settings = useBriefingSettings();
   const tracked = useTrackedNames();
@@ -81,7 +83,7 @@ export default function BriefingScreen({ embedded = false }: Props) {
     setRefreshing(true);
     try {
       await Promise.allSettled([
-        daily.refetch(), news.refetch(), settings.refetch(), tracked.refetch(),
+        daily.refetch(), goalBalances.refetch(), news.refetch(), settings.refetch(), tracked.refetch(),
       ]);
     } finally {
       setRefreshing(false);
@@ -131,7 +133,7 @@ export default function BriefingScreen({ embedded = false }: Props) {
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.accent} />}
       >
         {view === 'daily' && (
-          <DailyView colors={colors} daily={daily} tracked={tracked} />
+          <DailyView colors={colors} daily={daily} tracked={tracked} goalBalances={goalBalances} />
         )}
         {view === 'news' && (
           <NewsView colors={colors} news={news} highlightId={highlightId}
@@ -148,7 +150,7 @@ export default function BriefingScreen({ embedded = false }: Props) {
 
 // ── Daily ───────────────────────────────────────────────────────────────────
 
-function DailyView({ colors, daily, tracked }: any) {
+function DailyView({ colors, daily, tracked, goalBalances }: any) {
   const [showAllHoldings, setShowAllHoldings] = useState(false);
   const [showAllNotes, setShowAllNotes] = useState(false);
   const payload = daily.data?.payload;
@@ -184,12 +186,10 @@ function DailyView({ colors, daily, tracked }: any) {
   }
 
   const portfolio = payload?.portfolio ?? {};
-  const goalPct = portfolio.goal_progress_pct
-    ?? (portfolio.value && portfolio.goal_target
-      ? (portfolio.value / portfolio.goal_target) * 100 : undefined);
 
   return (
     <View style={{ gap: 14 }}>
+      <RoadTo100kCard colors={colors} query={goalBalances} />
       {!payload ? (
         <Empty colors={colors} icon="sunny-outline"
           text="No Daily yet. The first one publishes on the next weekday morning — holdings, Swap Watch, and what needs your attention. News scoring 7+ still pushes the moment it lands." />
@@ -210,19 +210,6 @@ function DailyView({ colors, daily, tracked }: any) {
                   </Text>
                 )}
               </Text>
-            )}
-            {goalPct != null && (
-              <>
-                <View style={[styles.goalTrack, { backgroundColor: colors.border }]}>
-                  <View style={[styles.goalFill, {
-                    backgroundColor: colors.accent,
-                    width: `${Math.max(0, Math.min(100, goalPct))}%`,
-                  }]} />
-                </View>
-                <Text style={[styles.small, { color: colors.textSecondary }]}>
-                  {goalPct.toFixed(0)}% of ${((portfolio.goal_target ?? 100000) / 1000).toFixed(0)}K by end of 2027
-                </Text>
-              </>
             )}
             {portfolio.pacing && (
               <Text style={[styles.small, { color: colors.textSecondary }]}>
@@ -392,6 +379,218 @@ function DailyView({ colors, daily, tracked }: any) {
             </View>
           </Section>
         )}
+    </View>
+  );
+}
+
+
+// ── Road to $100K (0.8.19) ──────────────────────────────────────────────────
+// Allocation segments, never a blended total alone: liquid Robinhood
+// distinct from locked retirement money, every slice dated, >45-day
+// slices flagged stale. All four balances are manual — edited here or
+// written by Bandit from a screenshot Kareem sends. Robinhood liquid
+// auto-snapshots once per business day after the close (stored, not
+// live); the Roth has no robin_stocks route and the 401(k)s have no
+// feed, so copy must never imply the locked slices auto-refresh.
+
+const GOAL_SEGMENT_COLORS: Record<string, string> = {
+  robinhood_liquid: '#22c55e',
+  robinhood_roth: '#2dd4bf',
+  voya_401k: '#f59e0b',
+  trowe_401k: '#818cf8',
+};
+
+function RoadTo100kCard({ colors, query }: { colors: any; query: any }) {
+  const data: GoalBalances | undefined = query.data;
+  const update = useUpdateGoalBalances();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<Record<string, { amount: string; as_of_date: string }>>({});
+
+  if (!data) {
+    return (
+      <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+        <Text style={[styles.cardLabel, { color: colors.textSecondary }]}>
+          Your Book · Road to $100K
+        </Text>
+        <Text style={[styles.small, { color: colors.textSecondary }]}>
+          {query.isLoading ? 'Loading balances…'
+            : `Couldn't load balances: ${(query.error as Error)?.message ?? 'unknown error'}`}
+        </Text>
+      </View>
+    );
+  }
+
+  const startEdit = () => {
+    setDraft(Object.fromEntries(data.accounts.map(a => [a.account_key, {
+      amount: String(a.amount),
+      as_of_date: a.as_of_date ?? '',
+    }])));
+    setEditing(true);
+  };
+
+  const save = async () => {
+    const accounts = [];
+    for (const a of data.accounts) {
+      const d = draft[a.account_key];
+      const amount = Number(String(d?.amount ?? '').replace(/[$,]/g, ''));
+      if (!Number.isFinite(amount) || amount < 0) {
+        Alert.alert('Check the amount', `${a.label} must be a non-negative number.`);
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d?.as_of_date ?? '')
+          || Number.isNaN(new Date(`${d.as_of_date}T12:00:00`).getTime())) {
+        Alert.alert('Check the date', `${a.label} needs an as-of date as YYYY-MM-DD.`);
+        return;
+      }
+      accounts.push({ account_key: a.account_key, amount, as_of_date: d.as_of_date });
+    }
+    try {
+      await update.mutateAsync(accounts);
+      setEditing(false);
+    } catch (e) {
+      Alert.alert("Couldn't save", (e as Error).message);
+    }
+  };
+
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+        <View style={styles.rowBetween}>
+          <Text style={[styles.cardLabel, { color: colors.textSecondary }]}>
+            Your Book · Road to $100K
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <Text style={[styles.small, { color: colors.textTertiary }]}>by Dec 2027</Text>
+            {!editing && (
+              <TouchableOpacity onPress={startEdit} hitSlop={10}
+                accessibilityLabel="Edit balances">
+                <Ionicons name="pencil-outline" size={16} color={colors.textSecondary} />
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+
+        <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 8 }}>
+          <Text style={[styles.goalPct, { color: colors.text }]}>
+            {data.goal_pct.toFixed(1)}%
+          </Text>
+          <Text style={{ color: colors.text, fontSize: 17, fontWeight: '600' }}>
+            {fmtMoney(data.total)}
+          </Text>
+          <Text style={[styles.small, { color: colors.textTertiary }]}>
+            of {fmtMoney(data.goal_target)}
+          </Text>
+        </View>
+
+        <View style={styles.segmentBar}>
+          {data.accounts.map(a => (
+            <View key={a.account_key} style={{
+              width: `${a.share_pct}%`,
+              minWidth: a.amount > 0 ? 3 : 0,
+              backgroundColor: GOAL_SEGMENT_COLORS[a.account_key],
+            }} />
+          ))}
+        </View>
+
+        {editing ? (
+          <View style={{ gap: 10 }}>
+            {data.accounts.map(a => (
+              <View key={a.account_key} style={{ gap: 4 }}>
+                <Text style={[styles.small, { color: colors.text, fontWeight: '600' }]}>
+                  <Text style={{ color: GOAL_SEGMENT_COLORS[a.account_key] }}>● </Text>
+                  {a.label} · {a.liquidity}
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <TextInput
+                    value={draft[a.account_key]?.amount ?? ''}
+                    onChangeText={v => setDraft(d => ({
+                      ...d, [a.account_key]: { ...d[a.account_key], amount: v },
+                    }))}
+                    keyboardType="decimal-pad"
+                    placeholder="Amount"
+                    placeholderTextColor={colors.textTertiary}
+                    style={[styles.input, { color: colors.text, borderColor: colors.border, flex: 1 }]}
+                  />
+                  <TextInput
+                    value={draft[a.account_key]?.as_of_date ?? ''}
+                    onChangeText={v => setDraft(d => ({
+                      ...d, [a.account_key]: { ...d[a.account_key], as_of_date: v },
+                    }))}
+                    placeholder="YYYY-MM-DD"
+                    placeholderTextColor={colors.textTertiary}
+                    autoCapitalize="none"
+                    style={[styles.input, { color: colors.text, borderColor: colors.border, width: 124 }]}
+                  />
+                </View>
+              </View>
+            ))}
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <TouchableOpacity onPress={save} disabled={update.isPending}
+                style={[styles.goalButton, { backgroundColor: colors.accent }]}>
+                <Text style={{ color: '#fff', fontWeight: '700' }}>
+                  {update.isPending ? 'Saving…' : 'Save balances'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => setEditing(false)}
+                style={[styles.goalButton, { borderWidth: 1, borderColor: colors.border }]}>
+                <Text style={{ color: colors.text, fontWeight: '600' }}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : (
+          <View style={{ gap: 9 }}>
+            {data.accounts.map(a => (
+              <GoalAccountRow key={a.account_key} colors={colors} account={a} />
+            ))}
+          </View>
+        )}
+
+        <View style={[styles.goalFooter, { borderTopColor: colors.border }]}>
+          <Text style={[styles.small, { color: colors.textSecondary }]}>
+            Liquid <Text style={{ color: colors.text, fontWeight: '700' }}>{fmtMoney(data.liquid)}</Text>
+            {' · '}Locked <Text style={{ color: colors.text, fontWeight: '700' }}>{fmtMoney(data.locked)}</Text>
+            {' · '}<Text style={{ color: colors.text, fontWeight: '700' }}>{fmtMoney(data.to_go)}</Text> to go
+          </Text>
+          <Text style={[styles.small, { color: colors.textTertiary }]}>
+            Robinhood liquid snapshots once each business day after the
+            close. Roth + 401(k)s are manual — edit here or send Bandit a
+            screenshot; they don't auto-refresh.
+            {data.seeded ? ' Showing seed values until the migration is applied.' : ''}
+          </Text>
+        </View>
+      </View>
+      {data.last_updated ? (
+        <Text style={[styles.small, { color: colors.textTertiary, paddingHorizontal: 2 }]}>
+          Last updated {formatDateFull(data.last_updated)}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function GoalAccountRow({ colors, account }: { colors: any; account: GoalAccount }) {
+  return (
+    <View>
+      <View style={styles.rowBetween}>
+        <Text style={[styles.small, { color: colors.text, fontSize: 13 }]}>
+          <Text style={{ color: GOAL_SEGMENT_COLORS[account.account_key] }}>● </Text>
+          {account.label}
+          <Text style={{ color: colors.textTertiary }}> · {account.liquidity}</Text>
+        </Text>
+        <Text style={[styles.small, { color: colors.text, fontSize: 13 }]}>
+          <Text style={{ fontWeight: '700' }}>{fmtMoney(account.amount)}</Text>
+          <Text style={{ color: colors.textTertiary }}> {Math.round(account.share_pct)}%</Text>
+        </Text>
+      </View>
+      {account.as_of_date ? (
+        <Text style={[styles.small, {
+          color: account.stale ? colors.warning : colors.textTertiary,
+          fontWeight: account.stale ? '700' : '400',
+        }]}>
+          as of {formatDateFull(account.as_of_date)}
+          {account.stale ? ' · stale — send a fresh screenshot' : ''}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -1011,6 +1210,13 @@ function formatDate(iso: string): string {
     : d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
+function formatDateFull(iso: string): string {
+  const d = new Date(`${iso}T12:00:00`);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
 function isTodayEt(iso: string): boolean {
   const today = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -1038,8 +1244,10 @@ const styles = StyleSheet.create({
   card: { borderRadius: 12, borderWidth: 1, padding: 14, gap: 8 },
   cardLabel: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
   portfolioValue: { fontSize: 28, fontWeight: '800', fontFamily: 'Menlo' },
-  goalTrack: { height: 6, borderRadius: 3, overflow: 'hidden' },
-  goalFill: { height: '100%', borderRadius: 3 },
+  goalPct: { fontSize: 34, fontWeight: '800', fontFamily: 'Menlo' },
+  segmentBar: { flexDirection: 'row', height: 14, borderRadius: 7, overflow: 'hidden' },
+  goalFooter: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10, gap: 4 },
+  goalButton: { borderRadius: 8, paddingHorizontal: 14, paddingVertical: 10, alignItems: 'center' },
   sectionTitle: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
   rowCard: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 6 },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },

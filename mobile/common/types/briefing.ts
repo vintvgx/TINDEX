@@ -166,3 +166,49 @@ export interface BriefingDaily {
   payload: BriefingDailyPayload;
   published_at: string;
 }
+
+/** Road to $100K (0.8.19) — allocation slices, never a blended total
+ *  alone. Robinhood liquid snapshots once per business day after the
+ *  close (stored, not live); Roth + 401(k)s are manual (in-app edit or
+ *  a screenshot Bandit writes via the Muse API) — no feed reaches them.
+ *  Every slice is dated; stale (>45 days) is flagged, not hidden. */
+export type GoalAccountKey =
+  | 'robinhood_liquid' | 'robinhood_roth' | 'voya_401k' | 'trowe_401k';
+
+export type GoalBalanceSource =
+  | 'screenshot' | 'manual' | 'seed' | 'robinhood_daily';
+
+export interface GoalAccount {
+  account_key: GoalAccountKey;
+  label: string;
+  liquidity: 'liquid' | 'locked';
+  amount: number;
+  /** ET date "YYYY-MM-DD" the balance was true. */
+  as_of_date: string | null;
+  source: GoalBalanceSource;
+  /** as_of_date more than 45 days old. */
+  stale: boolean;
+  /** Share of the combined total, 0-100. */
+  share_pct: number;
+  updated_at?: string | null;
+}
+
+export interface GoalBalances {
+  goal_target: number;
+  goal_pct: number;
+  total: number;
+  liquid: number;
+  locked: number;
+  to_go: number;
+  /** Freshest as_of_date across slices; per-slice dates still show. */
+  last_updated: string | null;
+  /** True while serving seed values (migration not yet applied). */
+  seeded: boolean;
+  accounts: GoalAccount[];
+}
+
+export interface GoalBalanceUpdate {
+  account_key: GoalAccountKey;
+  amount: number;
+  as_of_date: string;
+}
