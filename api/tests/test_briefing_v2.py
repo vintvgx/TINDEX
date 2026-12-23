@@ -502,3 +502,123 @@ def test_muse_alias_news_ingest_auth_dedupe_and_push(env):
     assert second.get_json()["data"]["outcome"] == "duplicate"
     assert third.get_json()["data"]["outcome"] == "duplicate"
     assert len(store["briefing_news_items"]) == 1
+
+
+# ── Road to $100K goal balances (0.8.19) ────────────────────────────────────
+
+def test_goal_balances_seed_fallback_totals_and_last_updated(env):
+    client, _ = env
+    data = client.get("/briefing/goal-balances").get_json()["data"]
+    assert data["seeded"] is True
+    assert data["total"] == 59714
+    assert data["goal_pct"] == 59.7
+    assert data["liquid"] == 16458
+    assert data["locked"] == 43256
+    assert data["to_go"] == 40286
+    # Freshest slice wins the line; stale 401(k) dates still ride along.
+    assert data["last_updated"] == "2026-12-17"
+    by_key = {a["account_key"]: a for a in data["accounts"]}
+    assert by_key["voya_401k"]["as_of_date"] == "2026-10-01"
+    assert by_key["voya_401k"]["stale"] is True
+    assert by_key["robinhood_liquid"]["liquidity"] == "liquid"
+    assert by_key["robinhood_roth"]["liquidity"] == "locked"
+    assert by_key["voya_401k"]["share_pct"] == 54.5
+
+
+def test_goal_balances_put_manual_edit_recomputes(env):
+    client, store = env
+    resp = client.put("/briefing/goal-balances", json={"accounts": [
+        {"account_key": "voya_401k", "amount": 34000,
+         "as_of_date": "2026-12-23"},
+    ]})
+    assert resp.status_code == 200
+    row = store["goal_balances"][0]
+    assert row["source"] == "manual" and row["amount"] == 34000
+    # Unwritten slices fall back to their dated seed, never a silent $0:
+    # 16458 + 545 + 34000 + 10181.
+    data = resp.get_json()["data"]
+    assert data["total"] == 61184
+    assert data["last_updated"] == "2026-12-23"
+
+
+def test_goal_balances_validation(env):
+    client, _ = env
+    bad = [
+        {"accounts": [{"account_key": "voya_401k", "amount": -1,
+                       "as_of_date": "2026-12-23"}]},
+        {"accounts": [{"account_key": "voya_401k", "amount": "34000",
+                       "as_of_date": "2026-12-23"}]},
+        {"accounts": [{"account_key": "voya_401k", "amount": True,
+                       "as_of_date": "2026-12-23"}]},
+        {"accounts": [{"account_key": "voya_401k", "amount": 34000,
+                       "as_of_date": "12/23/2026"}]},
+        {"accounts": [{"account_key": "voya_401k", "amount": 34000,
+                       "as_of_date": "2999-01-01"}]},
+        {"accounts": [{"account_key": "checking", "amount": 1,
+                       "as_of_date": "2026-12-23"}]},
+        {"accounts": [{"account_key": "voya_401k", "amount": 1,
+                       "as_of_date": "2026-12-23", "source": "plaid"}]},
+        {"accounts": [{"account_key": "robinhood_liquid", "amount": 99999,
+                       "as_of_date": "2026-12-23",
+                       "source": "robinhood_daily"}]},
+        {"accounts": []},
+        {},
+    ]
+    for body in bad:
+        assert client.put("/briefing/goal-balances",
+                          json=body).status_code == 400, body
+
+
+def test_goal_balances_muse_requires_key(env):
+    client, _ = env
+    assert client.get("/muse/briefing/goal-balances").status_code == 401
+    assert client.patch("/muse/briefing/goal-balances", json={
+        "account": "trowe_401k", "amount": 11000,
+        "as_of_date": "2026-12-23"}).status_code == 401
+    assert client.patch("/muse/briefing/goal-balances", json={
+        "account": "trowe_401k", "amount": 11000,
+        "as_of_date": "2026-12-23"},
+        headers={"X-Muse-Key": "wrong"}).status_code == 401
+
+
+def test_goal_balances_muse_screenshot_update(env):
+    client, store = env
+    # Seed all four through the Muse path, then update one from a
+    # screenshot — source audit + last_updated must follow the write.
+    seed = client.patch("/muse/briefing/goal-balances", headers=HEADERS, json={
+        "accounts": [
+            {"account": "robinhood_liquid", "amount": 16458,
+             "as_of_date": "2026-12-17", "source": "seed"},
+            {"account": "robinhood_roth", "amount": 545,
+             "as_of_date": "2026-12-17", "source": "seed"},
+            {"account": "voya_401k", "amount": 32530,
+             "as_of_date": "2026-10-01", "source": "seed"},
+            {"account": "trowe_401k", "amount": 10181,
+             "as_of_date": "2026-10-01", "source": "seed"},
+        ]})
+    assert seed.status_code == 200
+    resp = client.patch("/muse/briefing/goal-balances", headers=HEADERS, json={
+        "account": "trowe_401k", "amount": 11250.75,
+        "as_of_date": "2026-12-23"})
+    assert resp.status_code == 200
+    data = resp.get_json()["data"]
+    assert data["seeded"] is False
+    assert data["last_updated"] == "2026-12-23"
+    assert data["total"] == 60783.75
+    by_key = {a["account_key"]: a for a in data["accounts"]}
+    assert by_key["trowe_401k"]["source"] == "screenshot"
+    assert by_key["trowe_401k"]["stale"] is False
+    assert by_key["voya_401k"]["stale"] is True
+    stored = {r["account_key"]: r for r in store["goal_balances"]}
+    assert stored["trowe_401k"]["updated_at"]
+    # Muse GET reads the same payload back.
+    got = client.get("/muse/briefing/goal-balances",
+                     headers=HEADERS).get_json()["data"]
+    assert got["total"] == data["total"]
+
+
+def test_goal_balances_muse_validation_matches_app(env):
+    client, _ = env
+    resp = client.patch("/muse/briefing/goal-balances", headers=HEADERS, json={
+        "account": "voya_401k", "amount": -5, "as_of_date": "2026-12-23"})
+    assert resp.status_code == 400

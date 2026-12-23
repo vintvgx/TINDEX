@@ -14,6 +14,13 @@ Briefing v2 routes ("Your Book", 0.8.16) — holdings Daily + scored news.
   GET    /briefing/news              feed, newest first
   POST   /briefing/daily             publish a Daily (Muse key)
   GET    /briefing/daily             latest Daily (null until first one)
+  GET    /briefing/goal-balances     Road to $100K allocation slices
+  PUT    /briefing/goal-balances     in-app manual balance edit
+  GET    /muse/briefing/goal-balances   same read (Muse key)
+  PATCH  /muse/briefing/goal-balances   screenshot update (Muse key;
+                                     Kareem's standing instruction
+                                     Dec 23, 2026: "anytime I send a
+                                     screenshot, make the change")
 
 Publish/ingest also answer under /muse (POST /muse/briefing/daily,
 POST /muse/briefing/news — same handlers, same auth). Bandit's stored
@@ -29,6 +36,7 @@ v1 brief/digest endpoints are untouched; cutover is a later PR.
 
 import hashlib
 import hmac
+import math
 import os
 import re
 from datetime import date, datetime, timezone
@@ -528,6 +536,220 @@ def latest_daily():
         logger.warning("[briefing] daily read failed, returning null: %s", e)
         rows = []
     return _ok(rows[0] if rows else None)
+
+
+# ── Road to $100K goal balances (0.8.19) ────────────────────────────────────
+# Allocation slices for the $100K-by-Dec-2027 goal: liquid Robinhood
+# distinct from locked retirement money, every slice dated (his Dec 17,
+# 2026 requirement — a stale 401(k) must never masquerade as current).
+# Robinhood liquid auto-snapshots once per business day after the close
+# (services/briefing/goal_snapshot.py, source='robinhood_daily'). The
+# Roth IRA is unreachable via robin_stocks and Voya/T. Rowe have no
+# feed, so those slices are manual: edited in-app (PUT,
+# source='manual') or by Bandit from a screenshot Kareem sends
+# (PATCH /muse/..., source='screenshot').
+
+GOAL_TARGET = 100000
+GOAL_STALE_DAYS = 45
+
+# Fixed account set, display order. Labels/liquidity are server-owned so
+# a client can't relabel locked money as liquid.
+_GOAL_ACCOUNTS = (
+    ("robinhood_liquid", "Robinhood", "liquid"),
+    ("robinhood_roth", "RH Roth IRA", "locked"),
+    ("voya_401k", "COMPASS / Voya", "locked"),
+    ("trowe_401k", "T. Rowe (DEKA)", "locked"),
+)
+_GOAL_KEYS = tuple(k for k, _, _ in _GOAL_ACCOUNTS)
+_GOAL_SOURCES = ("screenshot", "manual", "seed", "robinhood_daily")
+
+# Read fallback before the 20261223 migration is applied, mirroring its
+# seed (RH Dec 17, 2026 Plaid; 401(k)s Oct 1, 2026 screenshots — stale,
+# and the as_of_date says so). Writes fail loudly until the table exists.
+_SEED_GOAL_BALANCES = [
+    {"account_key": "robinhood_liquid", "label": "Robinhood",
+     "liquidity": "liquid", "amount": 16458, "as_of_date": "2026-12-17",
+     "source": "seed"},
+    {"account_key": "robinhood_roth", "label": "RH Roth IRA",
+     "liquidity": "locked", "amount": 545, "as_of_date": "2026-12-17",
+     "source": "seed"},
+    {"account_key": "voya_401k", "label": "COMPASS / Voya",
+     "liquidity": "locked", "amount": 32530, "as_of_date": "2026-10-01",
+     "source": "seed"},
+    {"account_key": "trowe_401k", "label": "T. Rowe (DEKA)",
+     "liquidity": "locked", "amount": 10181, "as_of_date": "2026-10-01",
+     "source": "seed"},
+]
+
+
+def _goal_balances_payload(rows, seeded=False):
+    """Normalize stored rows into the card payload: fixed order, computed
+    total/liquid/locked/goal %, per-slice share + stale flag, and
+    last_updated = freshest as_of_date (per-slice dates still ride along
+    so the freshest can't hide a stale 401(k))."""
+    by_key = {r.get("account_key"): r for r in rows or []}
+    today = datetime.now(ET).date()
+    accounts = []
+    for key, label, liquidity in _GOAL_ACCOUNTS:
+        row = by_key.get(key) or {}
+        try:
+            amount = float(row.get("amount") or 0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        as_of_raw = str(row.get("as_of_date") or "")[:10] or None
+        try:
+            as_of = date.fromisoformat(as_of_raw) if as_of_raw else None
+        except ValueError:
+            as_of, as_of_raw = None, None
+        accounts.append({
+            "account_key": key,
+            "label": label,
+            "liquidity": liquidity,
+            "amount": round(amount, 2),
+            "as_of_date": as_of_raw,
+            "source": row.get("source") if row.get("source") in _GOAL_SOURCES else "manual",
+            "stale": bool(as_of and (today - as_of).days > GOAL_STALE_DAYS),
+            "updated_at": row.get("updated_at"),
+        })
+    total = round(sum(a["amount"] for a in accounts), 2)
+    liquid = round(sum(a["amount"] for a in accounts
+                       if a["liquidity"] == "liquid"), 2)
+    for a in accounts:
+        a["share_pct"] = round(a["amount"] / total * 100, 1) if total else 0.0
+    dated = [a["as_of_date"] for a in accounts if a["as_of_date"]]
+    return {
+        "goal_target": GOAL_TARGET,
+        "goal_pct": round(total / GOAL_TARGET * 100, 1),
+        "total": total,
+        "liquid": liquid,
+        "locked": round(total - liquid, 2),
+        "to_go": round(max(0.0, GOAL_TARGET - total), 2),
+        "last_updated": max(dated) if dated else None,
+        "seeded": seeded,
+        "accounts": accounts,
+    }
+
+
+def _read_goal_balances():
+    try:
+        rows = (_sb().table("goal_balances").select("*").execute().data or [])
+    except Exception as e:
+        logger.warning("[briefing] goal-balances read failed, using seed: %s", e)
+        return _goal_balances_payload(_SEED_GOAL_BALANCES, seeded=True)
+    if not rows:
+        return _goal_balances_payload(_SEED_GOAL_BALANCES, seeded=True)
+    # A missing slice falls back to its dated seed, never a silent $0.
+    merged = {r["account_key"]: dict(r) for r in _SEED_GOAL_BALANCES}
+    merged.update({r.get("account_key"): r for r in rows})
+    return _goal_balances_payload(list(merged.values()))
+
+
+def _validate_goal_updates(body, default_source, allowed_sources):
+    """Shared validation for in-app PUT and Muse PATCH. Accepts
+    {accounts: [{account|account_key, amount, as_of_date, source?}, ...]}
+    or a single such object. Returns (rows, error_response)."""
+    if not isinstance(body, dict):
+        return None, _err("body must be a JSON object")
+    items = body.get("accounts")
+    if items is None and (body.get("account") or body.get("account_key")):
+        items = [body]
+    if not isinstance(items, list) or not items:
+        return None, _err("accounts must be a non-empty array")
+    today = datetime.now(ET).date()
+    rows, seen = [], set()
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            return None, _err(f"accounts[{i}] must be an object")
+        key = item.get("account_key") or item.get("account")
+        if key not in _GOAL_KEYS:
+            return None, _err(f"accounts[{i}].account must be one of {_GOAL_KEYS}")
+        if key in seen:
+            return None, _err(f"duplicate account {key}")
+        seen.add(key)
+        amount = item.get("amount")
+        if (isinstance(amount, bool) or not isinstance(amount, (int, float))
+                or not math.isfinite(amount) or amount < 0):
+            return None, _err(f"accounts[{i}].amount must be a non-negative number")
+        raw_date = item.get("as_of_date")
+        try:
+            as_of = date.fromisoformat(str(raw_date))
+        except (TypeError, ValueError):
+            return None, _err(f"accounts[{i}].as_of_date must be YYYY-MM-DD")
+        if as_of > today:
+            return None, _err(f"accounts[{i}].as_of_date cannot be in the future")
+        source = item.get("source") or default_source
+        if source not in allowed_sources:
+            return None, _err(
+                f"accounts[{i}].source must be one of {allowed_sources}")
+        label, liquidity = next((l, q) for k, l, q in _GOAL_ACCOUNTS if k == key)
+        rows.append({
+            "account_key": key,
+            "label": label,
+            "liquidity": liquidity,
+            "amount": round(float(amount), 2),
+            "as_of_date": str(as_of),
+            "source": source,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+    return rows, None
+
+
+def _write_goal_balances(rows):
+    for row in rows:
+        _sb().table("goal_balances").upsert(
+            row, on_conflict="account_key").execute()
+    return _read_goal_balances()
+
+
+@bp.route("/goal-balances", methods=["GET"])
+def get_goal_balances():
+    return _ok(_read_goal_balances())
+
+
+@bp.route("/goal-balances", methods=["PUT"])
+def put_goal_balances():
+    """In-app manual edit (same no-per-request-auth contract as the other
+    app-facing briefing writes; the table itself is RLS-protected)."""
+    rows, denied = _validate_goal_updates(
+        request.get_json(silent=True) or {}, default_source="manual",
+        allowed_sources=("manual",))
+    if denied:
+        return denied
+    try:
+        return _ok(_write_goal_balances(rows))
+    except Exception as e:
+        logger.error("[briefing] goal-balances update failed: %s", e, exc_info=True)
+        return _err(f"failed to save goal balances: {e}", 500)
+
+
+@muse_bp.route("/goal-balances", methods=["GET"])
+def get_goal_balances_muse():
+    denied = _require_muse_key()
+    if denied:
+        return denied
+    return _ok(_read_goal_balances())
+
+
+@muse_bp.route("/goal-balances", methods=["PATCH", "POST"])
+def patch_goal_balances_muse():
+    """Screenshot update path: Kareem sends Bandit a balance screenshot,
+    Bandit writes it here with source='screenshot' (his explicit standing
+    approval, Dec 23, 2026 — these balances only, no other Muse writes).
+    Owner-scoped by the Muse key, same as daily publish / news ingest."""
+    denied = _require_muse_key()
+    if denied:
+        return denied
+    rows, invalid = _validate_goal_updates(
+        request.get_json(silent=True) or {}, default_source="screenshot",
+        allowed_sources=("screenshot", "seed"))
+    if invalid:
+        return invalid
+    try:
+        return _ok(_write_goal_balances(rows))
+    except Exception as e:
+        logger.error("[briefing] goal-balances screenshot update failed: %s",
+                     e, exc_info=True)
+        return _err(f"failed to save goal balances: {e}", 500)
 
 
 # ── /muse aliases (publish/ingest only) ─────────────────────────────────────
