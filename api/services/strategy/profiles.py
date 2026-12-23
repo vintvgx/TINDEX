@@ -146,6 +146,16 @@ PROFILES = {
         "tp2_close_pct": 0.35,
         "runner_trail_pct": 0.18,   # kept for reference; ignored when runner_mode="be_hold"
         "runner_mode": "be_hold",   # designed for this — lock TP1, ride runner to TP2/EOD risk-free
+        # Automatic runner structure-hold at TP2 (0.8.18, Kareem Dec 23
+        # 2026): TREND_RIDER only. When TP2 fills <= 11:30 ET with price
+        # on the right side of VWAP, <= 0.35% from it, composite re-scored
+        # STRONG and the 9/21 EMA stack aligned, the runner rides with
+        # trail/cascade/BE off, technical invalidation LIVE, and a floor
+        # at the TP1 price. Any condition failing leaves trail/BE/cascade
+        # exactly as before. See ExitManager.decide_structure_hold.
+        # NOTE: every TREND_RIDER strategy inherits this, including the
+        # currently-inactive live QQQ RIDE / IWM TREND if re-activated.
+        "runner_structure_hold": True,
         "sl_confirm_ticks": 2,
         # 5-min stop timer (2026-11-10): an SL hit starts a clock instead of
         # selling instantly — see ExitManager's sl_grace_* handling. Matches
@@ -1013,6 +1023,13 @@ GRACE_OVERRIDE_KEYS = {
     # declares it (off everywhere) — without this, get_profile() would
     # silently drop it on the entry-time override path.
     "runner_hold_eod",
+    # Runner structure-hold (0.8.18): declared on TREND_RIDER only; the
+    # allow-list entry lets a single strategy opt out via its own config
+    # overrides. _active/_floor/_decision are persisted mid-trade state
+    # (exit_overrides patch at TP2) so a restart restores an active hold
+    # instead of silently re-arming the trail.
+    "runner_structure_hold", "runner_structure_hold_active",
+    "runner_structure_hold_floor", "runner_structure_hold_decision",
 }
 
 
