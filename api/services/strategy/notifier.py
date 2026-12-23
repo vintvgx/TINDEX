@@ -213,6 +213,22 @@ class StrategyNotifier:
             tier=TIER_GENERAL, event_type="entry_blocked_technicals",
         )
 
+    def notify_after_loss_done(self, ticker: str, strategy_label: str,
+                               net_pnl: float, paper_mode: bool):
+        """After-loss done-for-day latch set (0.8.18): a trade fully
+        closed net-negative, so no strategy in this book enters again
+        today. GENERAL tier — it fires once per book per day, and the
+        trade-closed push already carried the loss itself."""
+        self._dispatch(
+            title=f"{'Paper' if paper_mode else 'Live'} done for today — after-loss rule",
+            body=(f"{strategy_label} {ticker} closed net ${net_pnl:,.0f}. "
+                  "No new entries in this account for the rest of the session; "
+                  "open positions keep their exits."),
+            data={"screen": "strategy"},
+            priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="after_loss_done",
+        )
+
     def notify_gate_watch_started(self, ticker: str, strategy_label: str, direction: str,
                                   summary: str, expires_at, kind: str = "breakout"):
         """The technicals gate blocked a breakout/reversal and the strategy is

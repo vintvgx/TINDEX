@@ -47,6 +47,8 @@ from typing import Optional
 
 import pytz
 
+from services.strategy import account_risk
+
 logger = logging.getLogger(__name__)
 ET = pytz.timezone("America/New_York")
 
@@ -266,7 +268,8 @@ class GateWatchMixin:
                 return
             # Paused / halted: this close was never evaluated — an unchecked
             # close breaks the 2-consecutive-STRONG requirement.
-            if not self.config.get("active", True) or self._session_halted:
+            if (not self.config.get("active", True) or self._session_halted
+                    or account_risk.after_loss_latched(self.paper)):
                 self._reset_auto_enter_streak()
                 return
             if self._gate_watch_inflight:
@@ -319,7 +322,8 @@ class GateWatchMixin:
                 self._reset_auto_enter_streak()
                 return
             if (not self.config.get("active", True)
-                    or self._session_halted or self.trade_taken):
+                    or self._session_halted or self.trade_taken
+                    or account_risk.after_loss_latched(self.paper)):
                 # Paused / halted / filled: this close was never evaluated —
                 # an unchecked close breaks the 2-consecutive-STRONG rule.
                 self._reset_auto_enter_streak()
@@ -390,7 +394,8 @@ class GateWatchMixin:
                 # R2: re-check the entry guards — the strategy may have been
                 # paused, halted, or filled while the evaluation was running.
                 if (not self.config.get("active", True)
-                        or self._session_halted or self.trade_taken):
+                        or self._session_halted or self.trade_taken
+                        or account_risk.after_loss_latched(self.paper)):
                     return
                 # A newer bar close arrived while this evaluation was running
                 # — this result is stale: the newer bar's hook already reset
@@ -476,7 +481,8 @@ class GateWatchMixin:
             generation = self._gate_watch_generation
             if self._pending_confirmation is not None or price is None:
                 return
-            if not self.config.get("active", True) or self._session_halted:
+            if (not self.config.get("active", True) or self._session_halted
+                    or account_risk.after_loss_latched(self.paper)):
                 # Paused / halted: this close was never evaluated — an
                 # unchecked close breaks the 2-consecutive-STRONG rule.
                 self._reset_auto_enter_streak()
@@ -547,7 +553,8 @@ class GateWatchMixin:
                         self._reset_auto_enter_streak()
                     return
                 if (self._pending_confirmation is not None or not self.config.get("active", True)
-                        or self._session_halted):
+                        or self._session_halted
+                        or account_risk.after_loss_latched(self.paper)):
                     return
                 kind = w.get("kind", "breakout")
                 if kind == "reversal" and not trigger:
