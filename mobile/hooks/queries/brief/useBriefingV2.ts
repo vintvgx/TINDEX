@@ -4,6 +4,8 @@ import type {
   BriefingDaily,
   BriefingNewsItem,
   BriefingSettings,
+  GoalBalanceUpdate,
+  GoalBalances,
   TrackedName,
   TrackedNameKind,
 } from '@/common/types/briefing';
@@ -102,5 +104,28 @@ export function useRemoveTrackedName() {
       }),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: ['briefing-tracked-names'] }),
+  });
+}
+
+export function useGoalBalances() {
+  return useQuery<GoalBalances>({
+    queryKey: ['briefing-goal-balances'],
+    queryFn: () => request('/briefing/goal-balances'),
+    staleTime: 60 * 1000,
+    retry: 1,
+  });
+}
+
+export function useUpdateGoalBalances() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (accounts: GoalBalanceUpdate[]) =>
+      request<GoalBalances>('/briefing/goal-balances', {
+        method: 'PUT',
+        body: JSON.stringify({ accounts }),
+      }),
+    onSuccess: (balances) => {
+      queryClient.setQueryData(['briefing-goal-balances'], balances);
+    },
   });
 }

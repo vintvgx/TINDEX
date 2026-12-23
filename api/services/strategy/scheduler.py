@@ -331,3 +331,29 @@ def schedule_expiry_reminders():
     logger.info("[Scheduler] Expiry reminder check scheduled (daily 9:00 AM ET)")
 
     return sched
+
+
+def schedule_goal_balance_snapshot():
+    """Road to $100K (0.8.19): once per business day after the close,
+    snapshot Robinhood brokerage equity into goal_balances. The job
+    itself skips NYSE holidays and refuses partial/zero data, keeping
+    the last stored dated value (see services/briefing/goal_snapshot).
+    16:15 ET is after both the regular and early (13:00) close."""
+    sched = get_scheduler()
+    if not sched:
+        logger.warning("[Scheduler] APScheduler not available — goal snapshot not scheduled")
+        return
+    if not sched.running:
+        sched.start()
+
+    def _run():
+        from services.briefing.goal_snapshot import run_daily_snapshot
+        run_daily_snapshot()
+
+    sched.add_job(
+        _run,
+        CronTrigger(day_of_week="mon-fri", hour=16, minute=15, timezone=ET),
+        id="job_goal_balance_snapshot", replace_existing=True,
+    )
+    logger.info("[Scheduler] Road-to-$100K Robinhood snapshot scheduled (weekdays 16:15 ET)")
+    return sched
