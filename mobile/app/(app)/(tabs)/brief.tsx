@@ -13,7 +13,7 @@ import {
 } from '@/hooks/queries/brief/useBriefingV2';
 import type {
   BriefingCheckpoint, BriefingDailyItem, BriefingHolding, BriefingNewsItem,
-  BriefingSwapWatch, GoalAccount, GoalBalances, TrackedNameKind,
+  BriefingSwapWatch, GoalAccount, GoalBalances, GoalBalanceUpdate, TrackedNameKind,
 } from '@/common/types/briefing';
 
 interface Props {
@@ -405,6 +405,9 @@ function RoadTo100kCard({ colors, query }: { colors: any; query: any }) {
   const update = useUpdateGoalBalances();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<Record<string, { amount: string; as_of_date: string }>>({});
+  // Values the last save replaced (0.8.20) — one-step undo for a fat-finger
+  // edit. Session-only; cleared by the next edit or an undo.
+  const [lastEdit, setLastEdit] = useState<GoalBalanceUpdate[] | null>(null);
 
   if (!data) {
     return (
@@ -425,11 +428,12 @@ function RoadTo100kCard({ colors, query }: { colors: any; query: any }) {
       amount: String(a.amount),
       as_of_date: a.as_of_date ?? '',
     }])));
+    setLastEdit(null);
     setEditing(true);
   };
 
   const save = async () => {
-    const accounts = [];
+    const accounts: GoalBalanceUpdate[] = [];
     for (const a of data.accounts) {
       const d = draft[a.account_key];
       const amount = Number(String(d?.amount ?? '').replace(/[$,]/g, ''));
@@ -442,13 +446,35 @@ function RoadTo100kCard({ colors, query }: { colors: any; query: any }) {
         Alert.alert('Check the date', `${a.label} needs an as-of date as YYYY-MM-DD.`);
         return;
       }
+      // Only send what actually changed: PUT stamps every row it carries as
+      // a manual edit, which would relabel an untouched Robinhood snapshot
+      // as "manual" and re-date it.
+      if (amount === a.amount && d.as_of_date === (a.as_of_date ?? '')) continue;
       accounts.push({ account_key: a.account_key, amount, as_of_date: d.as_of_date });
     }
+    if (accounts.length === 0) {
+      setEditing(false);
+      return;
+    }
+    const previous: GoalBalanceUpdate[] = data.accounts
+      .filter(a => a.as_of_date && accounts.some(u => u.account_key === a.account_key))
+      .map(a => ({ account_key: a.account_key, amount: a.amount, as_of_date: a.as_of_date as string }));
     try {
       await update.mutateAsync(accounts);
+      setLastEdit(previous.length ? previous : null);
       setEditing(false);
     } catch (e) {
       Alert.alert("Couldn't save", (e as Error).message);
+    }
+  };
+
+  const undoLastEdit = async () => {
+    if (!lastEdit) return;
+    try {
+      await update.mutateAsync(lastEdit);
+      setLastEdit(null);
+    } catch (e) {
+      Alert.alert("Couldn't undo", (e as Error).message);
     }
   };
 
@@ -551,6 +577,29 @@ function RoadTo100kCard({ colors, query }: { colors: any; query: any }) {
             {' · '}Locked <Text style={{ color: colors.text, fontWeight: '700' }}>{fmtMoney(data.locked)}</Text>
             {' · '}<Text style={{ color: colors.text, fontWeight: '700' }}>{fmtMoney(data.to_go)}</Text> to go
           </Text>
+          {data.pace?.monthly_needed != null && data.to_go > 0 ? (
+            <Text style={[styles.small, { color: colors.textSecondary }]}>
+              Needs about{' '}
+              <Text style={{ color: colors.text, fontWeight: '700' }}>
+                {fmtMoney(data.pace.monthly_needed)}/mo
+              </Text>
+              {' '}over the next {data.pace.months_left} months to reach {fmtMoney(data.goal_target)} by Dec 2027
+              {' '}(straight-line, not a forecast).
+            </Text>
+          ) : null}
+          {data.snapshot && ['fetch_failed', 'read_failed', 'write_failed'].includes(data.snapshot.status ?? '') ? (
+            <Text style={[styles.small, { color: colors.warning, fontWeight: '700' }]}>
+              Robinhood snapshot didn't update on {data.snapshot.date}
+              {' '}— showing the last dated balance.
+            </Text>
+          ) : null}
+          {lastEdit ? (
+            <TouchableOpacity onPress={undoLastEdit} disabled={update.isPending} hitSlop={8}>
+              <Text style={[styles.small, { color: colors.accent, fontWeight: '700' }]}>
+                {update.isPending ? 'Undoing…' : 'Undo last edit'}
+              </Text>
+            </TouchableOpacity>
+          ) : null}
           <Text style={[styles.small, { color: colors.textTertiary }]}>
             Robinhood liquid snapshots once each business day after the
             close. Roth + 401(k)s are manual — edit here or send Bandit a
@@ -567,6 +616,13 @@ function RoadTo100kCard({ colors, query }: { colors: any; query: any }) {
     </View>
   );
 }
+
+const GOAL_SOURCE_LABELS: Record<string, string> = {
+  robinhood_daily: 'Robinhood daily snapshot',
+  manual: 'edited in app',
+  screenshot: 'from screenshot',
+  seed: 'starting value',
+};
 
 function GoalAccountRow({ colors, account }: { colors: any; account: GoalAccount }) {
   return (
@@ -588,6 +644,7 @@ function GoalAccountRow({ colors, account }: { colors: any; account: GoalAccount
           fontWeight: account.stale ? '700' : '400',
         }]}>
           as of {formatDateFull(account.as_of_date)}
+          {' · '}{GOAL_SOURCE_LABELS[account.source] ?? account.source}
           {account.stale ? ' · stale — send a fresh screenshot' : ''}
         </Text>
       ) : null}

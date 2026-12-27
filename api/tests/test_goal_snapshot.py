@@ -21,6 +21,19 @@ from services.briefing.goal_snapshot import (  # noqa: E402
 )
 
 ET = pytz.timezone("America/New_York")
+
+
+@pytest.fixture(autouse=True)
+def no_real_push(monkeypatch):
+    """A failed snapshot pushes via StrategyNotifier (0.8.20) — never
+    build a real one in tests; and start each test with no LAST_RUN."""
+    from services.briefing import goal_snapshot as gs
+    monkeypatch.setattr(gs, "_notify_failure", lambda result: None)
+    gs.LAST_RUN.clear()
+    yield
+    gs.LAST_RUN.clear()
+
+
 # Wed Dec 23, 2026 16:15 ET — a business day.
 WED = ET.localize(datetime(2026, 12, 23, 16, 15))
 
@@ -184,3 +197,43 @@ def test_manual_newer_than_snapshot_wins():
     result = run_daily_snapshot(now=thu, fetch_fn=_fetch_ok, sb=_sb(store))
     assert result["written"] == ["robinhood_liquid"]
     assert store["goal_balances"][0]["source"] == "robinhood_daily"
+
+
+# ── 0.8.20: failure visibility ──────────────────────────────────────────────
+
+def _failing_fetch():
+    raise RuntimeError("mfa_required")
+
+
+def test_failed_snapshot_pushes_once_and_records_last_run():
+    from services.briefing import goal_snapshot as gs
+    pushed = []
+    result = run_daily_snapshot(now=WED, fetch_fn=_failing_fetch,
+                                sb=_sb({"goal_balances": []}),
+                                notify_fn=pushed.append)
+    assert result["status"] == "fetch_failed"
+    assert len(pushed) == 1 and pushed[0]["error"] == "mfa_required"
+    assert gs.LAST_RUN["status"] == "fetch_failed" and gs.LAST_RUN["date"] == "2026-12-23"
+
+
+def test_successful_and_skipped_snapshots_do_not_push():
+    from services.briefing import goal_snapshot as gs
+    pushed = []
+    ok = run_daily_snapshot(now=WED, fetch_fn=_fetch_ok,
+                            sb=_sb({"goal_balances": []}), notify_fn=pushed.append)
+    assert ok["status"] == "written" and gs.LAST_RUN["status"] == "written"
+    sat = ET.localize(datetime(2026, 12, 26, 16, 15))
+    skipped = run_daily_snapshot(now=sat, fetch_fn=_failing_fetch,
+                                 sb=_sb({"goal_balances": []}), notify_fn=pushed.append)
+    assert skipped["status"] == "skipped_non_business_day"
+    assert pushed == []
+
+
+def test_later_success_clears_the_failure_note():
+    from services.briefing import goal_snapshot as gs
+    run_daily_snapshot(now=WED, fetch_fn=_failing_fetch,
+                       sb=_sb({"goal_balances": []}), notify_fn=lambda r: None)
+    assert gs.LAST_RUN["status"] == "fetch_failed"
+    run_daily_snapshot(now=WED, fetch_fn=_fetch_ok,
+                       sb=_sb({"goal_balances": []}), notify_fn=lambda r: None)
+    assert gs.LAST_RUN["status"] == "written"

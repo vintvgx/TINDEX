@@ -829,6 +829,26 @@ class StrategyNotifier:
             user_ids=[user_id] if user_id else None,
         )
 
+    def notify_goal_snapshot_failed(self, status: str, error: str | None,
+                                    snapshot_date: str):
+        """Road to $100K daily Robinhood snapshot failed or was refused
+        (0.8.20). GENERAL tier: the card keeps the last dated balance, so
+        nothing is wrong yet — but it would otherwise go stale silently."""
+        reasons = {
+            "fetch_failed": "Robinhood login/fetch failed",
+            "read_failed": "couldn't read stored balances",
+            "write_failed": "couldn't save the new balance",
+        }
+        self._dispatch(
+            title="Road to $100K — Robinhood snapshot didn't update",
+            body=(f"{snapshot_date}: {reasons.get(status, status)}. The card keeps "
+                  f"the last dated balance. {(error or '')[:140]}").strip(),
+            data={"type": "goal_snapshot_failed", "screen": "brief",
+                  "section": "daily"},
+            priority=P_OPERATIONAL,
+            tier=TIER_GENERAL, event_type="goal_snapshot_failed",
+        )
+
     def notify_thesis_ready(self, ticker: str, user_id: str):
         """
         Bandit published the investing thesis this user asked for (Invest

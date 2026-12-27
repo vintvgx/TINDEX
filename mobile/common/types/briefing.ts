@@ -193,7 +193,24 @@ export interface GoalAccount {
   updated_at?: string | null;
 }
 
+/** Straight-line pace to the goal date (0.8.20) — not a forecast. */
+export interface GoalPace {
+  target_date: string;
+  months_left: number;
+  /** null once the goal date has passed. */
+  monthly_needed: number | null;
+}
+
+/** Last Robinhood snapshot run (in-process; null until one has run). */
+export interface GoalSnapshotStatus {
+  status: string | null;
+  date: string | null;
+  error?: string | null;
+}
+
 export interface GoalBalances {
+  pace?: GoalPace;
+  snapshot?: GoalSnapshotStatus | null;
   goal_target: number;
   goal_pct: number;
   total: number;
