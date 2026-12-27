@@ -211,9 +211,41 @@ def _sb():
     return get_supabase_service().client
 
 
-def run_daily_snapshot(now=None, fetch_fn=None, sb=None):
+# Last run outcome, in-process (0.8.20): surfaced on the card so a failed
+# snapshot isn't silent. Resets on restart — the push below is the durable
+# signal; the next run overwrites it.
+LAST_RUN: dict = {}
+_FAILURE_STATUSES = ("fetch_failed", "read_failed", "write_failed")
+
+_notifier = None
+
+
+def _notify_failure(result: dict) -> None:
+    """Best-effort GENERAL push when a snapshot fails. Never raises."""
+    global _notifier
+    try:
+        if _notifier is None:
+            from services.strategy.notifier import StrategyNotifier
+            _notifier = StrategyNotifier(_sb())
+        _notifier.notify_goal_snapshot_failed(
+            result.get("status"), result.get("error"), result.get("date", ""))
+    except Exception as e:
+        logger.warning("[goal-snapshot] failure push failed (non-fatal): %s", e)
+
+
+def run_daily_snapshot(now=None, fetch_fn=None, sb=None, notify_fn=None):
     """One business-day snapshot. Returns a status dict; never raises
-    for fetch/write failures (stored values simply stay, dated)."""
+    for fetch/write failures (stored values simply stay, dated). Records
+    the outcome in LAST_RUN and pushes once on a failure."""
+    result = _run_daily_snapshot(now=now, fetch_fn=fetch_fn, sb=sb)
+    LAST_RUN.clear()
+    LAST_RUN.update({k: result.get(k) for k in ("status", "date", "error")})
+    if result.get("status") in _FAILURE_STATUSES:
+        (notify_fn or _notify_failure)(result)
+    return result
+
+
+def _run_daily_snapshot(now=None, fetch_fn=None, sb=None):
     now_et = (now or datetime.now(ET)).astimezone(ET)
     today = now_et.date()
     if not is_business_day(today):

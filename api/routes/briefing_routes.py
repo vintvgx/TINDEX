@@ -550,6 +550,7 @@ def latest_daily():
 # (PATCH /muse/..., source='screenshot').
 
 GOAL_TARGET = 100000
+GOAL_TARGET_DATE = date(2027, 12, 31)   # "$100K by Dec 2027"
 GOAL_STALE_DAYS = 45
 
 # Fixed account set, display order. Labels/liquidity are server-owned so
@@ -617,13 +618,29 @@ def _goal_balances_payload(rows, seeded=False):
     for a in accounts:
         a["share_pct"] = round(a["amount"] / total * 100, 1) if total else 0.0
     dated = [a["as_of_date"] for a in accounts if a["as_of_date"]]
+    to_go = round(max(0.0, GOAL_TARGET - total), 2)
+    # Pace (0.8.20): the monthly contribution+growth needed to land on the
+    # target by the goal date, from today's total. Whole months remaining
+    # (min 1) — a straight-line figure, not a forecast.
+    months_left = max(1, (GOAL_TARGET_DATE.year - today.year) * 12
+                      + (GOAL_TARGET_DATE.month - today.month)
+                      + (1 if GOAL_TARGET_DATE.day >= today.day else 0))
+    pace = {
+        "target_date": str(GOAL_TARGET_DATE),
+        "months_left": months_left if today <= GOAL_TARGET_DATE else 0,
+        "monthly_needed": (round(to_go / months_left, 2)
+                           if today <= GOAL_TARGET_DATE else None),
+    }
+    from services.briefing.goal_snapshot import LAST_RUN
     return {
+        "pace": pace,
+        "snapshot": dict(LAST_RUN) or None,
         "goal_target": GOAL_TARGET,
         "goal_pct": round(total / GOAL_TARGET * 100, 1),
         "total": total,
         "liquid": liquid,
         "locked": round(total - liquid, 2),
-        "to_go": round(max(0.0, GOAL_TARGET - total), 2),
+        "to_go": to_go,
         "last_updated": max(dated) if dated else None,
         "seeded": seeded,
         "accounts": accounts,

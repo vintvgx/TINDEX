@@ -622,3 +622,20 @@ def test_goal_balances_muse_validation_matches_app(env):
     resp = client.patch("/muse/briefing/goal-balances", headers=HEADERS, json={
         "account": "voya_401k", "amount": -5, "as_of_date": "2026-12-23"})
     assert resp.status_code == 400
+
+
+# ── Road to $100K 0.8.20: pace + snapshot status ────────────────────────────
+
+def test_goal_balances_payload_has_pace_and_snapshot_status(env):
+    from routes import briefing_routes as br
+    from services.briefing import goal_snapshot as gs
+    gs.LAST_RUN.clear()
+    payload = br._goal_balances_payload(br._SEED_GOAL_BALANCES, seeded=True)
+    pace = payload["pace"]
+    assert pace["target_date"] == "2027-12-31"
+    assert pace["months_left"] >= 1
+    assert pace["monthly_needed"] == round(payload["to_go"] / pace["months_left"], 2)
+    assert payload["snapshot"] is None          # nothing has run yet
+    gs.LAST_RUN.update({"status": "fetch_failed", "date": "2026-12-28", "error": "mfa"})
+    assert br._goal_balances_payload(br._SEED_GOAL_BALANCES)["snapshot"]["status"] == "fetch_failed"
+    gs.LAST_RUN.clear()
