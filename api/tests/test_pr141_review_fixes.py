@@ -293,3 +293,31 @@ def test_expire_helper_noop_without_pending():
     eng = _engine()
     eng._pending_confirmation = None
     eng._expire_pending_for_after_loss()   # must not raise
+
+
+# ── notifier retry must not re-send to devices that already got the push ──
+
+def test_notifier_retry_only_resends_to_failed_tokens(monkeypatch):
+    from tests import test_notification_reliability as tn
+    from services.strategy import notifier as notifier_mod
+    monkeypatch.setattr(notifier_mod, "TIER_RETRY_BACKOFF_S", (0, 0))
+    fake = tn._FakeSupabase(tokens=[
+        {"expo_push_token": "ExponentPushToken[phone]", "notification_preferences": {}},
+        {"expo_push_token": "ExponentPushToken[ipad]", "notification_preferences": {}},
+    ])
+    n = tn._notifier(fake)
+    sent = []
+    fail_ipad_once = {"left": 1}
+
+    def post(url, json=None, **k):
+        sent.append(json["to"])
+        if json["to"].endswith("[ipad]") and fail_ipad_once["left"] > 0:
+            fail_ipad_once["left"] -= 1
+            return tn._Resp(status=500, text="boom")
+        return tn._Resp(status=200, text="ok")
+
+    monkeypatch.setattr(notifier_mod.requests, "post", post)
+    n._send_all("T", "B", {"strategy_id": "s1"},
+                tier=notifier_mod.TIER_CRITICAL, event_type="trade_exit")
+    assert sent.count("ExponentPushToken[phone]") == 1      # never re-sent
+    assert sent.count("ExponentPushToken[ipad]") == 2       # retried once

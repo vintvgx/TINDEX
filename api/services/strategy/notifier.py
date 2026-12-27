@@ -932,6 +932,10 @@ class StrategyNotifier:
         silently."""
         max_attempts = TIER_MAX_ATTEMPTS.get(tier, 1)
         last_error: str | None = None
+        # Tokens that already got this push on an earlier attempt: a retry
+        # must only re-send to the ones that failed, or a multi-device user
+        # gets the same trade alert 2-3 times whenever one device errors.
+        delivered: set[str] = set()
         for attempt in range(1, max_attempts + 1):
             try:
                 tokens = self._fetch_tokens(pref_key, user_ids, tier)
@@ -949,6 +953,13 @@ class StrategyNotifier:
                 # failed-delivery record, no ERROR.
                 logger.info("[StrategyNotifier] %s skipped (tier=%s): no eligible tokens",
                             event_type, tier)
+                return
+            all_tokens = tokens
+            tokens = [t for t in all_tokens if t not in delivered]
+            if not tokens:
+                # Everyone eligible already has it (a retry's fresh token
+                # fetch returned only already-delivered devices).
+                self._record_delivery(event_type, tier, title, data, "sent", None, attempt)
                 return
             message = {"title": title, "body": body, "data": data, "sound": "default"}
             if interruption_level:
@@ -973,6 +984,8 @@ class StrategyNotifier:
                     )
                     if resp.status_code != 200:
                         failures.append(f"{token[:12]}… → {resp.status_code}: {resp.text[:120]}")
+                    else:
+                        delivered.add(token)
                 except Exception as e:
                     failures.append(f"{token[:12]}… → {e}")
             if not failures:
