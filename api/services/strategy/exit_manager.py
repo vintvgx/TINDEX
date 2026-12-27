@@ -191,9 +191,14 @@ class ExitManager:
         # the TP1 price instead of breakeven / the -50% outer floor. EOD
         # close and a user stock stop still apply.
         self._structure_hold_enabled = bool(profile.get("runner_structure_hold", False))
+        # Manual hold-to-EOD supersedes the automatic hold, including on
+        # restore: a snapshot saved before the override persisted (or by
+        # an older build) must not resurrect a TP1 floor under a manual
+        # hold (PR #141 review).
         self._structure_hold_active = bool(
             profile.get("runner_structure_hold_active", False)
-            and self._structure_hold_enabled)
+            and self._structure_hold_enabled
+            and not self._runner_hold_eod)
         _sh_floor = profile.get("runner_structure_hold_floor")
         self._structure_hold_floor = (
             float(_sh_floor) if _sh_floor else (self.tp1 if self._structure_hold_active else None))
@@ -644,15 +649,25 @@ class ExitManager:
         if self._structure_hold_active and self._structure_hold_floor is not None:
             if current_option_price <= self._structure_hold_floor:
                 self._structure_floor_ticks += 1
-                if self._structure_floor_ticks < self._sl_ticks_needed:
+                if self._structure_floor_ticks >= self._sl_ticks_needed:
+                    self._log_decision("RUNNER_STRUCTURE_FLOOR_FIRE",
+                                       price=current_option_price,
+                                       floor=self._structure_hold_floor,
+                                       qty_remaining=self.qty_remaining)
+                    return self._action("CLOSE_ALL", self.qty_remaining,
+                                        "RUNNER_STRUCTURE_FLOOR", current_option_price)
+                # Still confirming the floor. An exit that is ALREADY
+                # confirmed (user stock stop, runner invalidation) must not
+                # wait a tick behind it (PR #141 review) — only hold here
+                # when neither is ready, otherwise fall through to them.
+                _other_confirmed = (
+                    (self._sl_stock is not None
+                     and self._sl_stock_bars >= max(1, self._sl_ticks_needed))
+                    or self._runner_exit_fired())
+                if not _other_confirmed:
                     return self._action("HOLD", 0, "STRUCTURE_FLOOR_CONFIRMING")
-                self._log_decision("RUNNER_STRUCTURE_FLOOR_FIRE",
-                                   price=current_option_price,
-                                   floor=self._structure_hold_floor,
-                                   qty_remaining=self.qty_remaining)
-                return self._action("CLOSE_ALL", self.qty_remaining,
-                                    "RUNNER_STRUCTURE_FLOOR", current_option_price)
-            self._structure_floor_ticks = 0
+            else:
+                self._structure_floor_ticks = 0
 
         # Premium-based stop. Before TP1: hard stop at entry × (1 - max_loss_pct).
         # After TP1: hard_stop is moved to entry_premium (breakeven), so the same
@@ -945,6 +960,18 @@ class ExitManager:
         # closes it in full — see _use_tp2 above), so "manage your own runner,
         # or let the stop handle it" already holds for both the single-contract
         # case and the runner of any multi-contract trade.
+        # A hold blocks the trim — and must also discard a confirmation made
+        # under it (PR #141 review): left pending, turning a manual hold off
+        # would sell on the next tick off a confirmation from before the
+        # hold, not the first tick after a fresh second-bar close. Not
+        # _cascade_close(): that resets _cascade_peak and would move the
+        # trigger for later candidates.
+        if self._cascade_fire_pending and (self._runner_hold_eod
+                                           or self._structure_hold_active):
+            self._cascade_candidate = None
+            self._cascade_fire_pending = False
+            self._log_decision("CASCADE_BLOCKED", price=current_option_price,
+                               blocked_reason="runner hold active")
         if (not self._runner_hold_eod and not self._structure_hold_active
                 and self._cascade_fire_pending
                 and self._cascade_active() and (not self._rungs or self._free_qty() > 0)):

@@ -168,7 +168,9 @@ def seed_from_closed_trades(rows, today=None) -> dict:
     """Boot seeding from today's orb_trades rows (0.8.18): rebuild each
     book's realized day P&L, cap mode, and after-loss latch from trades
     already FULLY closed today (exit_time set; row pnl is the trade's
-    cumulative net across legs — see TradeLogger.log_exit). Open rows
+    cumulative net across legs — see TradeLogger.log_exit). Closes are
+    replayed in exit order so the cap mode is the strictest reached, not
+    just the final total's. Open rows
     are ignored: their banked partial legs are not seeded (see module
     docstring). Sets state outright rather than adding, so calling it
     once at boot — before any in-process P&L exists — is the contract;
@@ -183,16 +185,24 @@ def seed_from_closed_trades(rows, today=None) -> dict:
                       if bool(r.get("paper_mode")) == paper and r.get("exit_time")]
             if not closed:
                 continue
-            total = sum(float(r.get("pnl") or 0.0) for r in closed)
+            # Replay the closes in exit order (PR #141 review): the cap mode
+            # is a high-water mark, so -$574 then +$274 must restore HALTED
+            # (what record_pnl would have latched live), not CONFIRMATION
+            # from the final -$300 total. ISO-8601 UTC strings sort
+            # chronologically; rows missing exit_time were filtered above.
+            closed.sort(key=lambda r: str(r.get("exit_time")))
+            running = 0.0
+            for r in closed:
+                leg = float(r.get("pnl") or 0.0)
+                running += leg
+                step_mode = mode_for_pnl(running)
+                if _STRICTNESS[step_mode] > _STRICTNESS[rec["mode"]]:
+                    rec["mode"] = step_mode
+                if leg < 0 and not rec["after_loss_done"]:
+                    rec["after_loss_done"] = True
+                    rec["after_loss_pnl"] = leg
+            total = running
             rec["realized_pnl"] = total
-            seeded_mode = mode_for_pnl(total)
-            if _STRICTNESS[seeded_mode] > _STRICTNESS[rec["mode"]]:
-                rec["mode"] = seeded_mode
-            losers = [float(r.get("pnl") or 0.0) for r in closed
-                      if float(r.get("pnl") or 0.0) < 0]
-            if losers and not rec["after_loss_done"]:
-                rec["after_loss_done"] = True
-                rec["after_loss_pnl"] = losers[0]
             summary["paper" if paper else "live"] = {
                 "closed_trades": len(closed),
                 "realized_pnl": round(total, 2),

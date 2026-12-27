@@ -1237,6 +1237,24 @@ class TradeLogger:
             logger.error("[TradeLogger] get_trades failed: %s", e)
             return []
 
+    def get_trades_closed_between(self, start_iso: str, end_iso: str,
+                                  limit: int = 1000) -> list:
+        """Rows fully closed in [start_iso, end_iso) by exit_time, whatever
+        their entry date. `trade_date` is the ENTRY session, so a trade
+        entered on an earlier session and closed today (a manual trade held
+        overnight) is missing from a trade_date query — the boot seed for
+        the account loss caps / after-loss latch (0.8.18) needs by close
+        date. Bounds are timestamptz ISO strings (exit_time is UTC)."""
+        try:
+            return (
+                self.client.table("orb_trades").select("*")
+                .gte("exit_time", start_iso).lt("exit_time", end_iso)
+                .order("exit_time").limit(limit).execute().data or []
+            )
+        except Exception as e:
+            logger.error("[TradeLogger] get_trades_closed_between failed: %s", e)
+            return []
+
     def get_open_trades(self) -> list[dict]:
         """
         Every orb_trades row with no exit_time yet — i.e. still open at the
