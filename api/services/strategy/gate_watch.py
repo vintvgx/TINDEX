@@ -321,9 +321,15 @@ class GateWatchMixin:
                 # breaks the 2-consecutive-STRONG requirement.
                 self._reset_auto_enter_streak()
                 return
+            if account_risk.after_loss_latched(self.paper):
+                # The latch never re-opens this session: expire the
+                # confirmation now rather than leave it PENDING with its
+                # preview subscription running (PR #141 review).
+                self._expire_pending_for_after_loss()
+                self._reset_auto_enter_streak()
+                return
             if (not self.config.get("active", True)
-                    or self._session_halted or self.trade_taken
-                    or account_risk.after_loss_latched(self.paper)):
+                    or self._session_halted or self.trade_taken):
                 # Paused / halted / filled: this close was never evaluated —
                 # an unchecked close breaks the 2-consecutive-STRONG rule.
                 self._reset_auto_enter_streak()
@@ -393,9 +399,11 @@ class GateWatchMixin:
                     return  # replaced or skipped while evaluating — discard
                 # R2: re-check the entry guards — the strategy may have been
                 # paused, halted, or filled while the evaluation was running.
+                if account_risk.after_loss_latched(self.paper):
+                    self._expire_pending_for_after_loss()
+                    return
                 if (not self.config.get("active", True)
-                        or self._session_halted or self.trade_taken
-                        or account_risk.after_loss_latched(self.paper)):
+                        or self._session_halted or self.trade_taken):
                     return
                 # A newer bar close arrived while this evaluation was running
                 # — this result is stale: the newer bar's hook already reset

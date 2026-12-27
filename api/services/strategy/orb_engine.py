@@ -1991,6 +1991,9 @@ class ORBEngine(GateWatchMixin):
             self.trade_entry_time = datetime.now(ET)
             self.timer_notified   = False
             self._sl_grace_notified = False  # reset for this trade's own grace window
+            # A full close still waiting on an in-flight priced exit must be
+            # judged on ITS legs before this entry zeroes the accumulator.
+            self._settle_deferred_full_close(force=True)
             self._active_trade_pnl = 0.0  # reset accumulator for this trade
             self._active_trade_legs = 0  # reset leg counter for this trade
             self._overlay_realized_pnl = 0.0
@@ -2238,6 +2241,13 @@ class ORBEngine(GateWatchMixin):
         self.contract_symbol   = row["contract_symbol"]
         self.trade_taken       = True
         self._overlay_realized_pnl = float(row.get("pnl") or 0.0)
+        # The after-loss latch (0.8.18) judges a trade by its NET across all
+        # legs (_active_trade_pnl at the full close). Without restoring the
+        # banked legs here, a TP1-banked trade restarted mid-runner would be
+        # judged on its final leg alone — a +$150 TP1 then a -$5 BE stop
+        # would falsely latch the book done for the day (PR #141 review).
+        self._active_trade_pnl = float(row.get("pnl") or 0.0)
+        self._active_trade_legs = len(row.get("exit_stages") or [])
         self._overlay_entry_underlying = row.get("underlying_price_entry")
         self._overlay_delta, self._overlay_delta_at = None, 0.0
         self._overlay_delta_try_at = 0.0
@@ -2935,6 +2945,19 @@ class ORBEngine(GateWatchMixin):
         s["count"] = s["count"] + 1 if strong else 0
         return s["count"]
 
+    def _expire_pending_for_after_loss(self) -> None:
+        """Resolve an open pending confirmation EXPIRED because the
+        after-loss done-for-day latch is set (0.8.18). Caller holds
+        _tick_lock. No-op without a pending confirmation."""
+        pc = self._pending_confirmation
+        if not pc:
+            return
+        self.debug.emit(
+            "INFO",
+            "Pending confirmation expired — after-loss done-for-day — "
+            f"{pc.get('direction')} {pc.get('contract_symbol')}")
+        self._resolve_pending("EXPIRED")
+
     def _reset_auto_enter_streak(self) -> None:
         """Zero the STRONG-close streak (setup ended, skipped, or entered)."""
         self._auto_enter_streak.update(direction=None, count=0)
@@ -3387,12 +3410,17 @@ class ORBEngine(GateWatchMixin):
             # own state already reflects "these contracts are spoken for"
             # before we spend up to 10s trying for a good fill off-thread.
             self._reserve_exit_qty(closing_all, contract_snapshot, qty_to_close)
-            threading.Thread(
-                target=self._run_priced_exit_and_finalize,
-                args=(action, contract_snapshot, direction_snapshot,
-                      qty_to_close, closing_all, current_price, entry_p, None),
-                daemon=True, name=f"PricedExit-{contract_snapshot}",
-            ).start()
+            self._begin_priced_exit()
+            try:
+                threading.Thread(
+                    target=self._run_priced_exit_and_finalize,
+                    args=(action, contract_snapshot, direction_snapshot,
+                          qty_to_close, closing_all, current_price, entry_p, None),
+                    daemon=True, name=f"PricedExit-{contract_snapshot}",
+                ).start()
+            except Exception:
+                self._end_priced_exit()
+                raise
             return
 
         # ── Instant market order (HARD_STOP / BREAKEVEN_STOP / EOD_CLOSE /
@@ -3648,24 +3676,123 @@ class ORBEngine(GateWatchMixin):
         exit path — see _handle_exit_action. Not used by submit_manual_exit,
         which runs _execute_priced_exit synchronously so the HTTP response can
         report the real fill."""
-        result = self._execute_priced_exit(qty_requested, contract_snapshot, limit_price_override)
-        shortfall = qty_requested - result["filled_qty"]
-        if shortfall > 0:
-            with self._tick_lock:
-                self._reconcile_exit_shortfall(shortfall, closing_all, contract_snapshot,
-                                                direction_snapshot)
-        if result["filled_qty"] <= 0:
-            logger.error("[ORBEngine] Priced exit for %s filled nothing", contract_snapshot)
-            self.debug.emit("ERROR", f"Priced exit for {contract_snapshot} did not fill any "
-                                      f"contracts — check server logs / broker manually")
+        try:
+            result = self._execute_priced_exit(qty_requested, contract_snapshot, limit_price_override)
+            shortfall = qty_requested - result["filled_qty"]
+            if shortfall > 0:
+                with self._tick_lock:
+                    self._reconcile_exit_shortfall(shortfall, closing_all, contract_snapshot,
+                                                    direction_snapshot)
+            if result["filled_qty"] <= 0:
+                logger.error("[ORBEngine] Priced exit for %s filled nothing", contract_snapshot)
+                self.debug.emit("ERROR", f"Priced exit for {contract_snapshot} did not fill any "
+                                          f"contracts — check server logs / broker manually")
+                return
+            self._finalize_exit(action, contract_snapshot, direction_snapshot,
+                                 result["filled_qty"], closing_all and shortfall == 0,
+                                 current_price, result["avg_fill_price"], entry_premium,
+                                 from_priced=True)
+        finally:
+            # Order matters: drop this exit from the in-flight count first,
+            # then let the last one out settle any deferred full close.
+            self._end_priced_exit()
+            self._settle_deferred_full_close()
+
+    # Priced exits (TP1/TP2) reserve their contracts up front and book on a
+    # worker thread; this counts the ones still in flight so a full close can
+    # tell whether it has seen every leg of its trade (0.8.18). Class-level
+    # defaults + one shared lock: the critical sections are a counter bump.
+    _priced_exits_inflight: int = 0
+    _deferred_full_close: dict | None = None
+    _INFLIGHT_LOCK = threading.Lock()
+
+    def _begin_priced_exit(self) -> None:
+        with self._INFLIGHT_LOCK:
+            self._priced_exits_inflight += 1
+
+    def _end_priced_exit(self) -> None:
+        with self._INFLIGHT_LOCK:
+            self._priced_exits_inflight = max(0, self._priced_exits_inflight - 1)
+
+    def _settle_full_close(self, contract_snapshot: str, direction_snapshot: str,
+                           cum_pnl: float) -> bool:
+        """Net-P&L bookkeeping for a fully closed trade: after-loss latch
+        (0.8.18), direction re-entry cooldown, the per-engine daily loss
+        limit, and the accumulator reset. `cum_pnl` is the trade's net
+        across every leg. Returns True when this close newly set the
+        after-loss latch (caller notifies once)."""
+        # After-loss done-for-day (0.8.18): judge the trade on its NET
+        # across every leg, not the final leg and not the day total — a
+        # TP1-banked trade BE-stopping net positive does not latch; any
+        # net-negative full close ends entries for this book today.
+        newly_latched = account_risk.record_trade_close(self.paper, cum_pnl)
+        if newly_latched:
+            self.debug.emit(
+                "WARN",
+                f"After-loss done-for-day latched — {contract_snapshot} "
+                f"closed net ${cum_pnl:.0f} across {self._active_trade_legs} "
+                f"leg(s). No new entries in this "
+                f"{'paper' if self.paper else 'live'} account this session; "
+                "open positions keep their exits.",
+            )
+        # Full close: record a direction-specific loss for re-entry cooldown,
+        # then check whether the daily loss limit has now been breached.
+        if self._active_trade_pnl < 0 and direction_snapshot:
+            self._last_loss_by_direction[direction_snapshot] = {
+                "time": datetime.now(ET),
+                "pnl":  self._active_trade_pnl,
+            }
+            self.debug.emit(
+                "WARN",
+                f"Loss recorded for {direction_snapshot} "
+                f"(${self._active_trade_pnl:.0f}). "
+                f"Re-entry cooldown active for "
+                f"{self.profile.get('re_entry_cooldown_min', 45)} min.",
+            )
+
+        limit = self.profile.get("daily_loss_limit", 0)
+        if limit > 0 and not self._session_halted and self._session_realized_pnl < -limit:
+            self._session_halted = True
+            self.debug.emit(
+                "ERROR",
+                f"Daily loss limit reached — session P&L: "
+                f"${self._session_realized_pnl:.0f} "
+                f"(limit: -${limit:.0f}). No more entries today.",
+            )
+
+        self._active_trade_pnl = 0.0  # reset for next trade
+        return newly_latched
+
+    def _settle_deferred_full_close(self, force: bool = False) -> None:
+        """Run a full close's net-P&L bookkeeping that _finalize_exit
+        deferred because another priced exit of the trade was still in
+        flight. Called when a priced-exit worker ends (the last one to
+        finish settles), and with force=True just before a new entry
+        resets the accumulator. By then every leg has booked into
+        _active_trade_pnl."""
+        if self._deferred_full_close is None:
             return
-        self._finalize_exit(action, contract_snapshot, direction_snapshot,
-                             result["filled_qty"], closing_all and shortfall == 0,
-                             current_price, result["avg_fill_price"], entry_premium)
+        if self._priced_exits_inflight > 0 and not force:
+            return
+        d, self._deferred_full_close = self._deferred_full_close, None
+        try:
+            cum = self._active_trade_pnl
+            if self._settle_full_close(d["contract"], d["direction"], cum):
+                self.notifier.notify_after_loss_done(
+                    ticker=self.ticker,
+                    strategy_label=self.strategy_name or self.profile_key,
+                    net_pnl=cum,
+                    paper_mode=self.paper,
+                )
+        except Exception as e:
+            logger.error("[ORBEngine] Deferred full-close settlement failed: %s", e,
+                         exc_info=True)
+            self.debug.emit("ERROR", f"Deferred full-close settlement failed: {e}")
 
     def _finalize_exit(self, action: dict, contract_snapshot: str, direction_snapshot: str,
                         qty_closed: int, closing_all: bool, current_price: float,
-                        exit_premium: float, entry_premium: float):
+                        exit_premium: float, entry_premium: float,
+                        from_priced: bool = False):
         """
         Logs the exit, updates session-level risk tracking, and notifies —
         shared by the instant market-order path and both priced-exit paths
@@ -3715,48 +3842,27 @@ class ORBEngine(GateWatchMixin):
 
         _after_loss_newly_latched = False
         if closing_all:
-            # After-loss done-for-day (0.8.18): judge the trade on its NET
-            # across every leg (_cum_pnl), not this final leg and not the
-            # day total — a TP1-banked trade BE-stopping net positive does
-            # not latch; any net-negative full close ends entries for this
-            # book today. Notify once, when the latch first sets (below).
-            _after_loss_newly_latched = account_risk.record_trade_close(
-                self.paper, _cum_pnl)
-            if _after_loss_newly_latched:
+            # Another priced exit of THIS trade still in flight (e.g. a TP1
+            # whose contracts were reserved but whose fill hasn't booked)
+            # means the legs seen so far are NOT the trade's net: a stop on
+            # the remainder landing first would be judged alone and could
+            # latch a trade that actually nets positive (PR #141 review).
+            # Defer the net-based settlement (latch / loss cooldown / daily
+            # limit / accumulator reset) until the last in-flight leg
+            # books — see _settle_deferred_full_close.
+            _others_inflight = self._priced_exits_inflight - (1 if from_priced else 0)
+            if _others_inflight > 0:
+                self._deferred_full_close = {
+                    "contract": contract_snapshot, "direction": direction_snapshot}
                 self.debug.emit(
-                    "WARN",
-                    f"After-loss done-for-day latched — {contract_snapshot} "
-                    f"closed net ${_cum_pnl:.0f} across {self._active_trade_legs} "
-                    f"leg(s). No new entries in this "
-                    f"{'paper' if self.paper else 'live'} account this session; "
-                    "open positions keep their exits.",
-                )
-            # Full close: record a direction-specific loss for re-entry cooldown,
-            # then check whether the daily loss limit has now been breached.
-            if self._active_trade_pnl < 0 and direction_snapshot:
-                self._last_loss_by_direction[direction_snapshot] = {
-                    "time": datetime.now(ET),
-                    "pnl":  self._active_trade_pnl,
-                }
-                self.debug.emit(
-                    "WARN",
-                    f"Loss recorded for {direction_snapshot} "
-                    f"(${self._active_trade_pnl:.0f}). "
-                    f"Re-entry cooldown active for "
-                    f"{self.profile.get('re_entry_cooldown_min', 45)} min.",
-                )
-
-            limit = self.profile.get("daily_loss_limit", 0)
-            if limit > 0 and not self._session_halted and self._session_realized_pnl < -limit:
-                self._session_halted = True
-                self.debug.emit(
-                    "ERROR",
-                    f"Daily loss limit reached — session P&L: "
-                    f"${self._session_realized_pnl:.0f} "
-                    f"(limit: -${limit:.0f}). No more entries today.",
-                )
-
-            self._active_trade_pnl = 0.0  # reset for next trade
+                    "INFO",
+                    f"Full close of {contract_snapshot} recorded with "
+                    f"{_others_inflight} priced exit(s) still in flight — "
+                    "net-P&L rules (after-loss latch, loss cooldown) "
+                    "deferred until they book.")
+            else:
+                _after_loss_newly_latched = self._settle_full_close(
+                    contract_snapshot, direction_snapshot, _cum_pnl)
 
         # Automatic runner structure-hold (0.8.18): judged once, at the
         # TP2 FILL (here, not at the evaluate() tick that requested the
@@ -3889,7 +3995,18 @@ class ORBEngine(GateWatchMixin):
                 or em.qty_remaining < 1
                 or em._structure_hold_decision is not None):
             return
-        underlying = current_price or self._last_underlying_price
+        # Bind the decision to the trade that produced it (PR #141 review):
+        # this worker runs outside _tick_lock and waits on the technicals
+        # gate, so a manual close + new entry can change active_trade_id
+        # before we persist below.
+        trade_id = self.active_trade_id
+        # Fill-time snapshot (PR #141 review): `current_price` is the tick
+        # that REQUESTED the priced exit, possibly seconds before the fill;
+        # the live underlying is fresher, and the VWAP below is read now.
+        # Prefer the latest observation, fall back to the request price,
+        # and with neither the decision fails closed (VWAP/composite
+        # conditions can't be verified -> normal runner handling).
+        underlying = self._last_underlying_price or current_price
         vwap = self._live_session_vwap()
 
         composite_total = composite_tier = None
@@ -3933,10 +4050,14 @@ class ORBEngine(GateWatchMixin):
             f"qty_remaining {em.qty_remaining}]",
             {"structure_hold_decision": decision},
         )
-        if self.active_trade_id:
+        # Persist only if this is still the same trade and ExitManager
+        # (a manual close + new manual entry during the gate wait must not
+        # inherit this trade's hold flags on restart).
+        if (trade_id is not None and self.active_trade_id == trade_id
+                and self.exit_manager is em):
             try:
                 self.logger.update_exit_levels(
-                    self.active_trade_id,
+                    trade_id,
                     exit_overrides_patch={
                         "runner_structure_hold_active": em._structure_hold_active,
                         "runner_structure_hold_floor": em._structure_hold_floor,

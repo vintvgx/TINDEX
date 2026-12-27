@@ -292,14 +292,34 @@ def recover_open_positions():
     # latch, 0.8.18) from today's already-closed trades BEFORE anything
     # can enter: both are in-process latches, so without this a mid-day
     # restart would silently re-arm entries after a losing close.
-    # Best-effort like the reconcile below — a seed failure must not
-    # block position recovery, but it is logged loudly because the
-    # caps/latch then start from zero.
+    # Seeded again after the recovery pass below, because the reconcile /
+    # offline-limit-fill bookkeeping there closes rows (log_exit) without
+    # touching account_risk (PR #141 review). Seeding sets state outright
+    # from the DB, so the second pass is idempotent.
+    _seed_account_risk_from_db()
     try:
+        _recover_open_positions_body()
+    finally:
+        _seed_account_risk_from_db()
+
+
+def _seed_account_risk_from_db() -> None:
+    """Best-effort: a seed failure must not block position recovery, but it
+    is logged loudly because the caps/latch then start from zero. Selects
+    by CLOSE time (exit_time within the current ET day), not trade_date —
+    a manual trade entered on an earlier session and closed today still
+    counts toward today's caps/latch (PR #141 review)."""
+    try:
+        from datetime import timedelta, timezone as _tz
         from services.strategy import account_risk as _account_risk
         _today_et = datetime.now(_account_risk.ET).date()
+        _start = _account_risk.ET.localize(datetime.combine(_today_et, datetime.min.time()))
+        _end = _account_risk.ET.localize(
+            datetime.combine(_today_et + timedelta(days=1), datetime.min.time()))
         _seed = _account_risk.seed_from_closed_trades(
-            logger_svc.get_trades(limit=500, trade_date=_today_et.isoformat()),
+            logger_svc.get_trades_closed_between(
+                _start.astimezone(_tz.utc).isoformat(),
+                _end.astimezone(_tz.utc).isoformat()),
             today=_today_et)
         if _seed:
             logger.warning("[strategy] Account risk seeded from today's closed "
@@ -308,6 +328,8 @@ def recover_open_positions():
         logger.error("[strategy] Account risk boot seed FAILED (%s) — daily "
                      "loss caps and after-loss latch start from zero today", e)
 
+
+def _recover_open_positions_body() -> None:
     # Close expired-option rows first so they don't appear in get_open_trades()
     # and never trigger an unnecessary broker lookup below.
     try:
@@ -1173,6 +1195,12 @@ def update_strategy_exits(strategy_id: str):
         # rebuilds the profile from — an in-memory-only hold would
         # silently re-arm the trail on the next Railway restart.
         exit_overrides_patch["runner_hold_eod"] = changed["runner_hold_eod"]
+        # A manual hold supersedes the automatic structure-hold in memory
+        # (ExitManager.apply_overrides) — persist that too, or a restart
+        # restores the stale active flag and its TP1 floor closes the
+        # runner under a manual hold, and manual on->off->restart would
+        # resurrect a hold that was deliberately retired (PR #141 review).
+        exit_overrides_patch["runner_structure_hold_active"] = False
         if changed["runner_hold_eod"]:
             # Hold cancels the BE countdown in memory — clear the stored
             # timestamp too, or a restart while hold is on restores it and

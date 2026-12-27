@@ -76,7 +76,11 @@ def test_seed_from_closed_trades_rebuilds_latch_and_caps():
     assert account_risk.after_loss_latched(True)
     assert not account_risk.after_loss_latched(False)
     assert account_risk.realized_pnl(True) == -300.0
-    assert account_risk.mode(True) == account_risk.CONFIRMATION
+    # -$574 then +$274: the loss crossed the hard cap on the way, so the
+    # restored mode is the strictest reached (HALTED), not the final
+    # -$300's CONFIRMATION (PR #141 review) — same as record_pnl would
+    # have latched live.
+    assert account_risk.mode(True) == account_risk.HALTED
     assert account_risk.realized_pnl(False) == 90.0
     assert summary["paper"]["after_loss_done"] is True
     assert summary["live"]["after_loss_done"] is False
@@ -185,6 +189,13 @@ def test_live_book_unaffected_by_paper_latch(monkeypatch):
     select.assert_called_once()
 
 
+# Fixed in-session clock for the pending-entry tests (PR #141 review): the
+# session-bounds check expires a confirmation after 16:00 ET, so with the
+# wall clock these tests only exercised the latch branch during market
+# hours. 10:15 ET on a weekday is inside the breakout window.
+NOW = oe.ET.localize(datetime(2026, 12, 23, 10, 15))
+
+
 def _pending_engine():
     eng = _engine()
     eng.trading_client = MagicMock()
@@ -194,8 +205,9 @@ def _pending_engine():
         "_contract": {"symbol": "SPY261223C00765000", "ask": 1.0, "bid": 0.95, "delta": 0.4},
         "_qty": 4, "_effective_profile": get_profile("TREND_RIDER"),
         "_gate_snapshot": None, "_auto_enter": True,
-        "created_at": datetime.now(oe.ET).isoformat(),
-        "expires_at": (datetime.now(oe.ET) + timedelta(minutes=5)).isoformat(),
+        "created_at": NOW.isoformat(),
+        "expires_at": (datetime.now(oe.ET) + timedelta(days=1)).isoformat(),  # wall-clock TTL
+        # (_pending_expired has no clock seam); only the session bounds use NOW
     }
     eng._pending_confirmation = pc
     return eng, pc
@@ -205,7 +217,7 @@ def test_pending_approval_blocked_after_latch():
     eng, _pc = _pending_engine()
     account_risk.record_trade_close(True, -176.0)
     with pytest.raises(RuntimeError, match="after-loss done-for-day"):
-        eng.approve_pending_entry("pc1")
+        eng.approve_pending_entry("pc1", now=NOW)
     eng.trading_client.submit_order.assert_not_called()
     assert eng._pending_confirmation is None  # resolved EXPIRED, not lingering
 
@@ -213,7 +225,7 @@ def test_pending_approval_blocked_after_latch():
 def test_auto_enter_pending_expires_after_latch():
     eng, _pc = _pending_engine()
     account_risk.record_trade_close(True, -176.0)
-    assert eng._auto_enter_pending() is False
+    assert eng._auto_enter_pending(now=NOW) is False
     eng.trading_client.submit_order.assert_not_called()
     assert eng._pending_confirmation is None
 
