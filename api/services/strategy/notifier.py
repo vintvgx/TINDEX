@@ -364,6 +364,8 @@ class StrategyNotifier:
             "LOW_VOLUME_EXIT":    "Low-volume exit",
             "TIME_STOP":          "Time stop — no progress to TP1",
             "RUNNER_INVALIDATION": "Runner exit — trend invalidated",
+            "RUNNER_TP1_CLOCK":   "Runner exit — back at TP1 and trend lost VWAP",
+            "RUNNER_ORIGINAL_STOP": "Runner stop — original stop held 15 min",
             "RUNNER_FLOOR_STOP":  "Runner profit floor",
             "MANUAL_CLOSE":       "Manually closed",
             "MANUAL_EXIT":        "Manually sold",

@@ -153,13 +153,16 @@ def _hit_tp1(em, price=1.40):
     return a
 
 
-def test_fires_close_all_on_last_contract():
+def test_confluence_does_not_sell_the_final_runner():
+    """0.8.21 (Dec 30 SPY 734P): the last contract is the final runner —
+    confluence invalidation sells managed contracts only, so with one
+    left it does nothing."""
     em = _em()
     _hit_tp1(em)
     em.update_qty(em.qty_remaining - 1)                 # last runner only
     em.on_runner_bar(bar(99.9, 13), zones=[{"low": 100.0, "high": 100.2}])
     a = em.evaluate(1.35)
-    assert (a["type"], a["qty"], a["reason"]) == ("CLOSE_ALL", 1, "RUNNER_INVALIDATION")
+    assert a["type"] == "HOLD" and em.qty_remaining == 1
 
 
 def test_inert_before_tp1():
@@ -190,7 +193,8 @@ def test_trail_confirm_does_not_delay_a_fired_exit():
     assert em.evaluate(1.10)["reason"] == "RUNNER_TRAIL_CONFIRMING"
     em.on_runner_bar(bar(99.9, 13), zones=[{"low": 100.0, "high": 100.2}])
     a = em.evaluate(1.10)                               # trail breached, would be confirming
-    assert (a["type"], a["qty"], a["reason"]) == ("CLOSE_ALL", 2, "RUNNER_INVALIDATION")
+    # 0.8.21: confluence sells the managed contract (qty - 1), keeps the runner.
+    assert (a["type"], a["qty"], a["reason"]) == ("CLOSE_PARTIAL", 1, "RUNNER_INVALIDATION")
 
 
 def test_trail_and_cascade_still_preserve_one():

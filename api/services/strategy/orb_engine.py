@@ -790,6 +790,7 @@ class ORBEngine(GateWatchMixin):
                     )
                 except Exception:
                     logger.error("[ORBEngine] Failed to persist TP line hit", exc_info=True)
+            self._persist_runner_state()
             if self.exit_manager and self.active_trade_id:
                 be_grace_now = self.exit_manager._be_grace_start
                 if (be_grace_now is not None) != be_grace_was_active:
@@ -2132,7 +2133,12 @@ class ORBEngine(GateWatchMixin):
                 # manual/custom override, rather than re-deriving a named
                 # profile's defaults. See
                 # docs/incidents/2026-07-14-position-lost-on-restart.md.
-                exit_overrides=effective_profile,
+                # 0.8.21: the original pre-TP1 stop rides in the snapshot so
+                # the post-TP1 breakeven move can never overwrite it (the
+                # runner's 15-min-grace backstop under structure-hold).
+                exit_overrides={**(effective_profile or {}),
+                                "runner_orig_stop": round(float(self.exit_manager.hard_stop), 4)
+                                if self.exit_manager.hard_stop else None},
                 hard_stop_price=self.exit_manager.hard_stop,
                 tp1_price=self.exit_manager.tp1,
                 tp2_price=self.exit_manager.tp2,
@@ -4043,7 +4049,7 @@ class ORBEngine(GateWatchMixin):
         self.debug.emit(
             "SUCCESS" if decision["activated"] else "INFO",
             f"Runner structure-hold at TP2: "
-            f"{'ACTIVE — floor $' + format(decision['floor'], '.2f') + ' (TP1), invalidation live' if decision['activated'] else 'not taken' + (' (manual hold-to-EOD on)' if decision['passed'] else ' — failed: ' + ', '.join(failed))} "
+            f"{'ACTIVE — TP1 clock ref $' + format(decision['floor'], '.2f') + ', invalidation live (final runner exempt)' if decision['activated'] else 'not taken' + (' (manual hold-to-EOD on)' if decision['passed'] else ' — failed: ' + ', '.join(failed))} "
             f"[composite {composite_total} {composite_tier}, "
             f"VWAP dist {decision['vwap_distance_pct']}%, "
             f"EMA9/21 {decision['ema9']}/{decision['ema21']}, "
@@ -5248,6 +5254,26 @@ class ORBEngine(GateWatchMixin):
                                 f"MUSE_REVERSAL hold complete — technicals {score}/{need} "
                                 f"({detail}) — waiting")
 
+    def _persist_runner_state(self) -> None:
+        """0.8.21: write the TP1-clock start, wrong-side VWAP closes and
+        original-stop grace start into exit_overrides when they change, so
+        a restart resumes the clock instead of granting a fresh one (or
+        losing the streak). Transition-only; best-effort like the other
+        runner/grace persists."""
+        em = self.exit_manager
+        if em is None or not self.active_trade_id or not em._structure_hold_active:
+            return
+        state = em.runner_persist_state()
+        key = (self.active_trade_id, repr(state))
+        if getattr(self, "_runner_state_persisted", None) == key:
+            return
+        try:
+            self.logger.update_exit_levels(
+                trade_id=self.active_trade_id, exit_overrides_patch=state)
+            self._runner_state_persisted = key
+        except Exception:
+            logger.error("[ORBEngine] Failed to persist runner clock state", exc_info=True)
+
     def _feed_runner_exit(self, bar: OrbBar) -> None:
         """Bar-cadence feed for ExitManager's runner exit (runner_exit_enabled).
         Seeds swings/RSI from the hub's session bars on first use (the
@@ -5258,6 +5284,11 @@ class ORBEngine(GateWatchMixin):
         close path (RUNNER_INVALIDATION is not a price-seeking reason)."""
         em = self.exit_manager
         if getattr(em, "_runner_exit", None) is None:
+            # No invalidation tracker, but a structure-hold's TP1 clock
+            # still needs the 5m-vs-VWAP closes.
+            if getattr(em, "_structure_hold_active", False) and em.tp1_hit:
+                em.on_runner_bar(bar, None, self._live_session_vwap())
+                self._persist_runner_state()
             return
         try:
             if em.runner_exit_needs_seed:
@@ -5271,10 +5302,16 @@ class ORBEngine(GateWatchMixin):
                 em.on_runner_bar(bar)   # keeps history warm; inert pre-TP1
                 return
             fired = em.on_runner_bar(bar, self._runner_zones(), self._live_session_vwap())
+            self._persist_runner_state()
             if fired:
+                n = em.runner_exit_sell_qty()
                 self.debug.emit("WARN", f"Runner invalidation ({fired['trigger']}) on {em._runner_exit.bar} "
-                                        f"close ${fired['close']:.2f} — selling remaining "
-                                        f"{em.qty_remaining} contract(s)", {"runner_exit": fired})
+                                        f"close ${fired['close']:.2f} — "
+                                        + (f"selling {n} of {em.qty_remaining} contract(s)"
+                                           + (", final runner kept" if n < em.qty_remaining else "")
+                                           if n > 0 else
+                                           f"final runner exempt, holding {em.qty_remaining}"),
+                                {"runner_exit": fired})
         except Exception:
             logger.error("[ORBEngine] runner exit feed failed for %s", self.ticker, exc_info=True)
 

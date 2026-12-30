@@ -131,22 +131,27 @@ def test_trail_disabled_while_structure_hold_active():
     assert em.qty_remaining == 1
 
 
-def test_floor_exit_at_tp1_after_confirm_ticks():
+def test_first_touch_of_tp1_no_longer_sells_the_runner():
+    """0.8.21: the instant TP1 floor is gone — touching TP1 starts a clock
+    (see test_runner_tp1_clock.py), it never sells."""
     em = _to_tp2(_em())
     _decide(em)
-    a = _tick(em, 1.30)
-    assert a["type"] == "HOLD" and a["reason"] == "STRUCTURE_FLOOR_CONFIRMING"
-    a = _tick(em, 1.29)
-    assert a["type"] == "CLOSE_ALL" and a["reason"] == "RUNNER_STRUCTURE_FLOOR"
-    assert em.qty_remaining == 0
+    for _ in range(4):
+        a = _tick(em, 1.29)
+        assert a["type"] == "HOLD", a
+    assert em.qty_remaining == 1
+    assert em._tp1_clock_start is not None
 
 
-def test_floor_tick_counter_resets_on_recovery():
+def test_tp1_clock_resets_confirm_counter_on_recovery():
     em = _to_tp2(_em())
     _decide(em)
-    assert _tick(em, 1.29)["reason"] == "STRUCTURE_FLOOR_CONFIRMING"
-    assert _tick(em, 1.45)["type"] == "HOLD"          # back above floor
-    assert _tick(em, 1.29)["reason"] == "STRUCTURE_FLOOR_CONFIRMING"
+    _tick(em, 1.29)
+    assert em._tp1_clock_start is not None
+    assert _tick(em, 1.45)["type"] == "HOLD"          # recovery < 15%: clock keeps running
+    assert em._tp1_clock_start is not None
+    assert _tick(em, 1.60)["type"] == "HOLD"          # > 15% above TP1 (1.495): cancelled
+    assert em._tp1_clock_start is None
 
 
 def test_invalidation_stays_live_during_structure_hold():
@@ -182,16 +187,17 @@ def test_manual_hold_overrides_structure_hold():
 
 
 def test_restored_active_hold_from_profile_snapshot():
-    # Restart path: exit_overrides snapshot carries active + floor.
+    # Restart path: exit_overrides snapshot carries active + a LEGACY
+    # (0.8.18) floor — it must restore the hold but never re-arm the
+    # instant TP1 floor.
     em = _em(runner_structure_hold_active=True, runner_structure_hold_floor=1.30)
     em.tp1_hit = True
     em.be_stop_active = True
     em.hard_stop = 1.00
     assert em._structure_hold_active
     assert em._runner_exit is not None  # invalidation tracker rebuilt
-    _tick(em, 1.29)
-    a = _tick(em, 1.29)
-    assert a["reason"] == "RUNNER_STRUCTURE_FLOOR"
+    for _ in range(3):
+        assert _tick(em, 1.29)["type"] == "HOLD"
 
 
 # ── fail cases: normal trail behavior unchanged ──────────────────────────

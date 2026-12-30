@@ -25,7 +25,10 @@ breakout. Not applied to REVERSAL trades, whose entries sit on the far
 side of the range by design (their own levels are phase 2).
 
 Pure — no I/O. ExitManager owns one per position and turns `fired` into
-a CLOSE_ALL "RUNNER_INVALIDATION" on the next tick.
+a "RUNNER_INVALIDATION" on the next tick. 0.8.21: a confluence fire sells
+only the managed contracts (qty_remaining - 1) — the final runner is
+exempt; only the opening-range failure ("orb_failed", a clear reversal)
+sells it.
 """
 from datetime import timedelta
 
@@ -66,6 +69,11 @@ class RunnerInvalidation:
         self.prior_extreme = None   # swing high (CALL) / low (PUT) the break is measured against
         self._bounce_close = None   # close of the post-break bounce bar
         self.fired: dict | None = None
+        # 0.8.21: once a confluence fire has been acted on (managed
+        # contracts sold) or the position is down to its final runner,
+        # only the opening-range override can fire again — confluence
+        # must never end the final runner (Dec 30 2026 SPY 734P).
+        self.confluence_spent = False
 
     # ── feed ────────────────────────────────────────────────────────────────
 
@@ -172,6 +180,9 @@ class RunnerInvalidation:
         if self.orb_override and orb_level and self._beyond(close, orb_level):
             return self._fire("orb_failed", close, level=orb_level)
 
+        if self.confluence_spent:
+            return None
+
         structure_level, extreme = self._swing_refs()
 
         # Trend re-asserts: a close beyond the prior swing extreme clears every latch.
@@ -209,6 +220,14 @@ class RunnerInvalidation:
                               structure_level=structure_level, rsi=rsi_now)
         return None
 
+    def consume_confluence(self) -> None:
+        """A confluence fire was acted on (or the final runner is exempt):
+        clear it and stop evaluating confluence, so a later opening-range
+        failure can still fire — `fired` latching would otherwise mask it."""
+        self.confluence_spent = True
+        if self.fired and self.fired.get("trigger") == "confluence":
+            self.fired = None
+
     def _fire(self, trigger: str, close: float, **detail) -> dict:
         self.fired = {"trigger": trigger, "close": close, "bar": self.bar,
                       "signals": self.signals(), **{k: v for k, v in detail.items() if v is not None}}
@@ -220,5 +239,6 @@ class RunnerInvalidation:
 
     def to_dict(self) -> dict:
         return {"bar": self.bar, "buffer_pct": round(self.buffer * 100, 4), "armed": self.armed,
-                "orb_override": self.orb_override, "prior_extreme": self.prior_extreme,
+                "orb_override": self.orb_override, "confluence_spent": self.confluence_spent,
+                "prior_extreme": self.prior_extreme,
                 "fired": self.fired, **self.signals()}

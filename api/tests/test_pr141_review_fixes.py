@@ -202,10 +202,12 @@ def test_confirmed_invalidation_not_delayed_by_floor_confirming():
     assert a["type"] == "CLOSE_ALL" and a["reason"] == "RUNNER_INVALIDATION"
 
 
-def test_floor_still_confirms_when_nothing_else_is_ready():
+def test_tp1_touch_holds_and_starts_the_clock_when_nothing_else_is_ready():
+    # 0.8.21: replaces the 0.8.18 STRUCTURE_FLOOR_CONFIRMING behavior.
     em = _to_tp2(_em())
     _decide(em)
-    assert _tick(em, 1.29)["reason"] == "STRUCTURE_FLOOR_CONFIRMING"
+    assert _tick(em, 1.29)["type"] == "HOLD"
+    assert em._tp1_clock_start is not None
 
 
 def test_cascade_confirmation_cleared_while_hold_blocks_it():
