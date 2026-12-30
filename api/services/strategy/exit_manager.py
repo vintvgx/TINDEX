@@ -95,6 +95,32 @@ STRUCTURE_HOLD_CUTOFF = time(11, 30)          # TP2 fill must be <= 11:30 ET
 STRUCTURE_HOLD_VWAP_MAX_DIST_PCT = 0.35       # |price - VWAP| / VWAP, %
 STRUCTURE_HOLD_COMPOSITE_MIN = 6              # composite STRONG threshold
 
+# Runner TP1-clock exit (0.8.21, Kareem Dec 30 2026) — replaces the
+# instant TP1 structure floor. Premium returning to the TP1 price starts
+# a clock (it does NOT sell); the clock cancels if premium re-asserts
+# >15% above TP1. After RUNNER_CLOCK_MINUTES at/below TP1 the runner sells
+# ONLY IF RUNNER_VWAP_CLOSES_NEEDED consecutive 5-minute underlying closes
+# sit on the wrong side of session VWAP — premium alone never closes it
+# (0DTE theta decays an intact structure's premium on its own).
+RUNNER_CLOCK_MINUTES = 25
+RUNNER_CLOCK_CANCEL_PCT = 0.15
+RUNNER_VWAP_CLOSES_NEEDED = 5
+# Original pre-TP1 stop as a runner backstop under structure-hold: a
+# breach starts this grace; recovery cancels; expiry sells.
+RUNNER_SL_GRACE_SECONDS = 900
+
+
+def _parse_iso_et(value):
+    """ISO string -> aware ET datetime; None for missing/garbage (state
+    restored from exit_overrides must never crash construction)."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
+
 # Sentinel distinguishing "sl_grace_minutes not provided" (leave the current
 # stop-type alone) from "sl_grace_minutes explicitly set to None" (switch to
 # Hard Stop) in ExitManager.apply_overrides — None itself is a meaningful
@@ -203,7 +229,30 @@ class ExitManager:
         self._structure_hold_floor = (
             float(_sh_floor) if _sh_floor else (self.tp1 if self._structure_hold_active else None))
         self._structure_hold_decision = profile.get("runner_structure_hold_decision")
-        self._structure_floor_ticks = 0
+        # 0.8.21: the TP1 price is no longer a sell floor — a legacy
+        # snapshot's runner_structure_hold_floor must not resurrect the
+        # instant floor. _structure_hold_floor is now only the reference
+        # level for the TP1 clock below.
+        self._structure_floor_ticks = 0          # clock-fire confirm ticks
+        self._tp1_clock_start = _parse_iso_et(profile.get("runner_tp1_clock_start"))
+        # Current consecutive wrong-side-of-VWAP 5m closes (last 5 kept),
+        # [{"close":..,"vwap":..,"ts":..}]; restored across restarts.
+        _wc = profile.get("runner_vwap_wrong_closes")
+        self._vwap_wrong_closes: list = (
+            [dict(c) for c in _wc if isinstance(c, dict)][-RUNNER_VWAP_CLOSES_NEEDED:]
+            if isinstance(_wc, list) else [])
+        self._clock_minutes = float(profile.get("runner_clock_minutes") or RUNNER_CLOCK_MINUTES)
+        # Original pre-TP1 stop, persisted at entry (runner_orig_stop) so
+        # the post-TP1 breakeven move can never overwrite it.
+        _os = profile.get("runner_orig_stop")
+        self._orig_stop = (float(_os) if _os
+                           else (self.hard_stop if self.hard_stop and self.hard_stop < entry_premium
+                                 else None))
+        self._runner_sl_grace_seconds = int(profile.get("runner_sl_grace_seconds")
+                                            or RUNNER_SL_GRACE_SECONDS)
+        self._runner_sl_grace_start = _parse_iso_et(profile.get("runner_sl_grace_start"))
+        self._runner_sl_recovery_start = None
+        self._runner_sl_ticks = 0
 
         # Consolidation-exit was removed entirely (2026-07-29 — closed winning
         # positions too early on a normal post-TP1 pause; SL/TP1/TP2/cascade
@@ -598,8 +647,10 @@ class ExitManager:
         in-flight trail/BE/cascade countdown cancelled so a pending timer
         can't sell into the hold."""
         self._structure_hold_active = True
-        self._structure_hold_floor = self.tp1
+        self._structure_hold_floor = self.tp1     # TP1-clock reference level
         self._structure_floor_ticks = 0
+        self._tp1_clock_start = None
+        self._vwap_wrong_closes = []
         self._trail_breach_start = None
         self._be_grace_start = None
         self._cascade_candidate = None
@@ -640,34 +691,18 @@ class ExitManager:
             return self._action("CLOSE_ALL", self.qty_remaining, "HARD_STOP_FLOOR",
                                 current_option_price)
 
-        # Structure-hold floor (0.8.18): while the automatic hold is
-        # active the runner's protection is the TP1 price, not breakeven
-        # or the -50% outer floor above. Same confirm-tick count as the
-        # premium stop (one bad quote doesn't sell the runner), but no
-        # grace window — TP1 is already banked profit, the floor exists
-        # to keep the runner's share of it. EOD close above still wins.
-        if self._structure_hold_active and self._structure_hold_floor is not None:
-            if current_option_price <= self._structure_hold_floor:
-                self._structure_floor_ticks += 1
-                if self._structure_floor_ticks >= self._sl_ticks_needed:
-                    self._log_decision("RUNNER_STRUCTURE_FLOOR_FIRE",
-                                       price=current_option_price,
-                                       floor=self._structure_hold_floor,
-                                       qty_remaining=self.qty_remaining)
-                    return self._action("CLOSE_ALL", self.qty_remaining,
-                                        "RUNNER_STRUCTURE_FLOOR", current_option_price)
-                # Still confirming the floor. An exit that is ALREADY
-                # confirmed (user stock stop, runner invalidation) must not
-                # wait a tick behind it (PR #141 review) — only hold here
-                # when neither is ready, otherwise fall through to them.
-                _other_confirmed = (
-                    (self._sl_stock is not None
-                     and self._sl_stock_bars >= max(1, self._sl_ticks_needed))
-                    or self._runner_exit_fired())
-                if not _other_confirmed:
-                    return self._action("HOLD", 0, "STRUCTURE_FLOOR_CONFIRMING")
-            else:
-                self._structure_floor_ticks = 0
+        # Structure-hold exits (0.8.21). The 0.8.18 instant TP1 floor is
+        # gone: the runner no longer sells on first touch of the TP1
+        # price. Instead (1) the TP1 clock — premium back at TP1 starts
+        # a 25-min clock that closes only with 5 consecutive 5m closes
+        # on the wrong side of VWAP — and (2) the ORIGINAL pre-TP1 stop
+        # as a 15-min-grace backstop. The -50% outer floor and EOD above
+        # still bypass both.
+        if self._structure_hold_active:
+            _hold_action = (self._runner_clock_step(current_option_price)
+                            or self._runner_original_sl_step(current_option_price))
+            if _hold_action is not None:
+                return _hold_action
 
         # Premium-based stop. Before TP1: hard stop at entry × (1 - max_loss_pct).
         # After TP1: hard_stop is moved to entry_premium (breakeven), so the same
@@ -933,7 +968,7 @@ class ExitManager:
                 if elapsed < self._trail_confirm_seconds:
                     # A fired runner exit sells everything now rather than
                     # waiting out a confirm window that would sell only 1.
-                    if not self._runner_exit_fired():
+                    if self.runner_exit_sell_qty() <= 0:
                         return self._action("HOLD", 0, "RUNNER_TRAIL_CONFIRMING")
                 else:
                     self._trail_breach_start = None
@@ -984,11 +1019,166 @@ class ExitManager:
 
         # Runner technical invalidation — any qty, runner phase only. Last in
         # priority: every exit above still wins when it triggers the same tick.
-        if self._runner_exit_fired() and self.qty_remaining > 0:
-            return self._action("CLOSE_ALL", self.qty_remaining, "RUNNER_INVALIDATION",
+        # 0.8.21: the FINAL runner is exempt from confluence invalidation
+        # (it sells the managed contracts, qty_remaining - 1); only the
+        # opening-range failure — a clear reversal — sells everything.
+        sell_qty = self.runner_exit_sell_qty()
+        if sell_qty > 0:
+            if sell_qty >= self.qty_remaining:
+                return self._action("CLOSE_ALL", self.qty_remaining, "RUNNER_INVALIDATION",
+                                    current_option_price)
+            # Acted on: stop confluence re-firing every bar while the
+            # partial fills; a later orb_failed can still fire.
+            self._log_decision("RUNNER_INVALIDATION_PARTIAL", qty=sell_qty,
+                               kept=self.qty_remaining - sell_qty, price=current_option_price)
+            self._runner_exit.consume_confluence()
+            return self._action("CLOSE_PARTIAL", sell_qty, "RUNNER_INVALIDATION",
                                 current_option_price)
 
         return self._action("HOLD", 0, "")
+
+    # ── 0.8.21 runner exits ─────────────────────────────────────────────────
+
+    def runner_exit_sell_qty(self) -> int:
+        """Contracts the invalidation exit would sell now: all of them for a
+        clear reversal (orb_failed), qty_remaining - 1 for confluence, and
+        nothing for confluence when only the final runner is left."""
+        if self.qty_remaining <= 0 or not self._runner_exit_fired():
+            return 0
+        if (self._runner_exit.fired or {}).get("trigger") == "orb_failed":
+            return self.qty_remaining
+        return max(0, self.qty_remaining - 1)
+
+    def _runner_sl_level(self) -> float | None:
+        """The original pre-TP1 stop: the BE guard captured when TP1 moved
+        the stop (honors a pre-TP1 user edit), else the value persisted at
+        entry."""
+        lvl = self._be_guard if self._be_guard else self._orig_stop
+        return float(lvl) if lvl and lvl > 0 else None
+
+    def _vwap_closes_view(self) -> list:
+        return [{"close": c.get("close"), "vwap": c.get("vwap")}
+                for c in self._vwap_wrong_closes]
+
+    def _runner_clock_step(self, price: float) -> dict | None:
+        """TP1-clock exit under structure-hold. Starts when premium is at/
+        below the TP1 price, cancels on a >15% recovery above it, fires
+        only after the clock AND 5 wrong-side 5m closes."""
+        tp1 = self.tp1
+        if price is None or not tp1:
+            return None
+        if price <= tp1 and self._tp1_clock_start is None:
+            self._tp1_clock_start = self._now()
+            self._log_decision("RUNNER_TP1_CLOCK_STARTED", price=price, tp1=tp1,
+                               clock_minutes=self._clock_minutes,
+                               vwap_wrong_closes=self._vwap_closes_view(),
+                               qty_remaining=self.qty_remaining)
+        elif (self._tp1_clock_start is not None
+              and price > tp1 * (1 + RUNNER_CLOCK_CANCEL_PCT)):
+            self._log_decision("RUNNER_TP1_CLOCK_CANCELLED", price=price, tp1=tp1,
+                               cancel_above=round(tp1 * (1 + RUNNER_CLOCK_CANCEL_PCT), 4),
+                               vwap_wrong_closes=self._vwap_closes_view())
+            self._tp1_clock_start = None
+            self._structure_floor_ticks = 0
+        if self._tp1_clock_start is None:
+            return None
+        elapsed = (self._now() - self._tp1_clock_start).total_seconds()
+        if (price <= tp1 and elapsed >= self._clock_minutes * 60
+                and len(self._vwap_wrong_closes) >= RUNNER_VWAP_CLOSES_NEEDED):
+            self._structure_floor_ticks += 1
+            if self._structure_floor_ticks >= self._sl_ticks_needed:
+                self._log_decision("RUNNER_TP1_CLOCK_FIRE", price=price, tp1=tp1,
+                                   elapsed_sec=int(elapsed),
+                                   vwap_side="wrong",
+                                   vwap_wrong_closes=self._vwap_closes_view(),
+                                   qty_remaining=self.qty_remaining)
+                return self._action("CLOSE_ALL", self.qty_remaining,
+                                    "RUNNER_TP1_CLOCK", price)
+        else:
+            self._structure_floor_ticks = 0
+        return None
+
+    def _runner_original_sl_step(self, price: float) -> dict | None:
+        """Original pre-TP1 stop as the runner's backstop while the
+        breakeven stop is suspended by structure-hold: breach -> 15-min
+        grace, recovery cancels, expiry sells. (-50% floor is checked
+        before this and sells immediately.) A user stock stop owns the
+        premium-stop slot when set, as everywhere else."""
+        lvl = self._runner_sl_level()
+        if (price is None or lvl is None or not self.tp1_hit or not self.be_stop_active
+                or self._sl_stock is not None):
+            return None
+        if price <= lvl:
+            self._runner_sl_recovery_start = None
+            if self._runner_sl_grace_start is None:
+                self._runner_sl_ticks += 1
+                if self._runner_sl_ticks < self._sl_ticks_needed:
+                    return None
+                self._runner_sl_grace_start = self._now()
+                self._log_decision("RUNNER_SL_GRACE_STARTED", price=price, stop=lvl,
+                                   seconds=self._runner_sl_grace_seconds,
+                                   qty_remaining=self.qty_remaining)
+            elapsed = (self._now() - self._runner_sl_grace_start).total_seconds()
+            if elapsed >= self._runner_sl_grace_seconds:
+                self._log_decision("RUNNER_SL_GRACE_EXPIRED", price=price, stop=lvl,
+                                   elapsed_sec=int(elapsed))
+                self._runner_sl_grace_start = None
+                return self._action("CLOSE_ALL", self.qty_remaining,
+                                    "RUNNER_ORIGINAL_STOP", price)
+            return self._action("HOLD", 0, "RUNNER_SL_GRACE")
+        # Back above the original stop.
+        self._runner_sl_ticks = 0
+        if self._runner_sl_grace_start is not None:
+            rec = self._sl_grace_recovery_seconds
+            if rec <= 0:
+                self._cancel_runner_sl_grace(price, lvl)
+            else:
+                if self._runner_sl_recovery_start is None:
+                    self._runner_sl_recovery_start = self._now()
+                if (self._now() - self._runner_sl_recovery_start).total_seconds() >= rec:
+                    self._cancel_runner_sl_grace(price, lvl)
+        return None
+
+    def _cancel_runner_sl_grace(self, price: float, lvl: float) -> None:
+        self._log_decision("RUNNER_SL_GRACE_CANCELLED", price=price, stop=lvl)
+        self._runner_sl_grace_start = None
+        self._runner_sl_recovery_start = None
+
+    def runner_persist_state(self) -> dict:
+        """exit_overrides patch for restart survival (engine writes it on
+        change): TP1-clock start, wrong-side VWAP closes, original-SL grace."""
+        return {
+            "runner_tp1_clock_start": (self._tp1_clock_start.isoformat()
+                                       if self._tp1_clock_start else None),
+            "runner_vwap_wrong_closes": [dict(c) for c in self._vwap_wrong_closes],
+            "runner_sl_grace_start": (self._runner_sl_grace_start.isoformat()
+                                      if self._runner_sl_grace_start else None),
+        }
+
+    def _on_5m_vwap_close(self, bar, vwap: float | None) -> None:
+        """Track consecutive 5m closes on the wrong side of session VWAP
+        (above for PUT, below for CALL). Counted only under structure-hold;
+        a right-side close resets the streak; unknown VWAP changes nothing."""
+        if not self._structure_hold_active or not vwap:
+            return
+        get = (lambda k: bar.get(k)) if isinstance(bar, dict) else (lambda k: getattr(bar, k, None))
+        close, ts = get("close"), get("ts")
+        if close is None or ts is None:
+            return
+        ts = (ts if ts.tzinfo else ET.localize(ts)).astimezone(ET)
+        # A 1m bar (start time ts) closes a 5m bar when its end lands on a
+        # 5-minute boundary of the session (09:30 ET anchored).
+        session_open = ts.replace(hour=9, minute=30, second=0, microsecond=0)
+        if ts < session_open or (int((ts - session_open).total_seconds() // 60) + 1) % 5 != 0:
+            return
+        wrong = close > vwap if self.direction == "PUT" else close < vwap
+        if wrong:
+            self._vwap_wrong_closes.append({"close": round(float(close), 4),
+                                            "vwap": round(float(vwap), 4),
+                                            "ts": ts.isoformat(timespec="minutes")})
+            del self._vwap_wrong_closes[:-RUNNER_VWAP_CLOSES_NEEDED]
+        else:
+            self._vwap_wrong_closes = []
 
     def _runner_exit_fired(self) -> bool:
         # Manual hold-to-EOD overrides invalidation too — the user
@@ -1014,11 +1204,18 @@ class ExitManager:
     def on_runner_bar(self, bar, zones: list | None = None, vwap: float | None = None) -> dict | None:
         """Feed one closed 1m underlying bar to the runner exit. Arms on the
         first bar after TP1; returns the fire detail once, else None."""
+        # 5m closes vs session VWAP for the TP1 clock (independent of the
+        # invalidation tracker; counted only under structure-hold).
+        self._on_5m_vwap_close(bar, vwap)
         rx = self._runner_exit
         if rx is None:
             return None
         if self.tp1_hit:
             rx.arm()
+        # Final runner: confluence can't sell it, so stop evaluating it —
+        # a latched confluence fire would otherwise mask a later orb_failed.
+        if self.qty_remaining <= 1 and not rx.confluence_spent:
+            rx.consume_confluence()
         fired = rx.on_bar(bar, zones, vwap)
         if fired:
             self._log_decision("RUNNER_INVALIDATION_FIRED", **{k: v for k, v in fired.items() if k != "signals"},
@@ -1913,6 +2110,10 @@ class ExitManager:
                 # resurrect the structure-hold — trail/BE resume instead.
                 if self._structure_hold_active:
                     self._structure_hold_active = False
+                    self._tp1_clock_start = None
+                    self._runner_sl_grace_start = None
+                    self._runner_sl_recovery_start = None
+                    self._vwap_wrong_closes = []
                     self._log_decision("RUNNER_STRUCTURE_HOLD_OVERRIDDEN",
                                        floor=self._structure_hold_floor)
             elif self.tp1_hit and self._runner_mode == "trail":
@@ -2035,6 +2236,18 @@ class ExitManager:
                 "floor":    (round(self._structure_hold_floor, 4)
                              if self._structure_hold_floor is not None else None),
                 "decision": self._structure_hold_decision,
+                "clock": {
+                    "tp1": round(self.tp1, 4),
+                    "started_at": (self._tp1_clock_start.isoformat()
+                                   if self._tp1_clock_start else None),
+                    "minutes": self._clock_minutes,
+                    "vwap_wrong_closes": self._vwap_closes_view(),
+                    "closes_needed": RUNNER_VWAP_CLOSES_NEEDED,
+                },
+                "original_stop": self._runner_sl_level(),
+                "original_stop_grace_started_at": (
+                    self._runner_sl_grace_start.isoformat()
+                    if self._runner_sl_grace_start else None),
             },
             "runner_floor_pct":    self._runner_floor_pct,
             "runner_exit":         self._runner_exit.to_dict() if self._runner_exit else None,

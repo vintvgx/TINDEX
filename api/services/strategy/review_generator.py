@@ -121,9 +121,14 @@ EOD_HARD_CLOSE      Position still open at hard deadline — force-closed.
 TIME_STOP           No progress toward TP1 within the strategy's time-stop window
                     (peak premium never reached the progress target) — closed
                     to stop theta bleed on a dead trade.
-RUNNER_INVALIDATION Post-TP1 runner (all contracts, incl. the last) sold on a
-                    structure break + a second signal, or a close back inside
-                    the opening range.
+RUNNER_INVALIDATION Post-TP1 managed contracts (all but the final runner) sold
+                    on a structure break + a second signal; the final runner is
+                    sold only on a close back inside the opening range.
+RUNNER_TP1_CLOCK    Structure-hold runner sold: premium sat at/below the TP1
+                    price for 25 minutes AND 5 consecutive 5m underlying closes
+                    were on the wrong side of session VWAP.
+RUNNER_ORIGINAL_STOP Structure-hold runner sold at the original pre-TP1 stop
+                    after its 15-minute grace expired.
 RUNNER_FLOOR_STOP   Post-TP1 runner hit its profit floor (entry + runner_floor_pct).
 
 ─── Output Format ───────────────────────────────────────────────────────────

@@ -1030,6 +1030,11 @@ GRACE_OVERRIDE_KEYS = {
     # instead of silently re-arming the trail.
     "runner_structure_hold", "runner_structure_hold_active",
     "runner_structure_hold_floor", "runner_structure_hold_decision",
+    # Runner TP1-clock + original-stop backstop (0.8.21): tunables and the
+    # persisted mid-trade state (clock start, wrong-side VWAP closes,
+    # original pre-TP1 stop, its grace start) so a restart resumes it.
+    "runner_clock_minutes", "runner_sl_grace_seconds", "runner_orig_stop",
+    "runner_tp1_clock_start", "runner_vwap_wrong_closes", "runner_sl_grace_start",
 }
 
 

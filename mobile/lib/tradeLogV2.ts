@@ -84,6 +84,7 @@ const REASON: Record<string, string> = {
   CASCADE_EXIT: 'Cascade', CASCADE_FIRE: 'Cascade',
   BREAKEVEN_STOP: 'Breakeven stop', RUNNER_FLOOR_STOP: 'Runner profit floor',
   RUNNER_TRAIL_STOP: 'Runner trailing stop', RUNNER_INVALIDATION: 'Runner exit · trend invalidated',
+  RUNNER_TP1_CLOCK: 'Runner exit · back at TP1, lost VWAP', RUNNER_ORIGINAL_STOP: 'Runner stop · original stop held 15 min',
   HARD_STOP: 'Hard stop', HARD_STOP_STOCK: 'Stop (stock line)', HARD_STOP_FLOOR: 'Hard stop floor', TIME_STOP: 'Time stop',
   EOD_CLOSE: 'EOD close', EOD_HARD_CLOSE: 'EOD hard close',
   MANUAL_EXIT: 'Manual exit', MANUAL_CLOSE: 'Manual close', FORCE_CLOSE: 'Force closed',
