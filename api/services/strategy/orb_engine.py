@@ -1236,6 +1236,35 @@ class ORBEngine(GateWatchMixin):
             pass
         return None
 
+    def _clock_session_vwap(self, bar) -> Optional[float]:
+        """Full-session VWAP (09:30 ET through `bar`) for the TP1 clock's
+        5m-close test. Not the hub-status value, which only refreshes at ORB
+        finalization / breakout, omits 09:30-09:45, and is None after a
+        restart. Uses the hub's 1m buffer when it still reaches back to the
+        open (it holds 240 bars, so after ~13:30 it doesn't), else a REST
+        fetch of the session's 1m bars. None when unknown — the caller then
+        neither advances nor resets the streak."""
+        try:
+            ts = bar.ts if bar.ts.tzinfo else ET.localize(bar.ts)
+            ts = ts.astimezone(ET)
+            open_ = ts.replace(hour=9, minute=30, second=0, microsecond=0)
+            hub_bars = [b for b in self._hub.get_recent_bars(self.ticker)
+                        if getattr(b, "ts", None) is not None
+                        and open_ <= (b.ts if b.ts.tzinfo else ET.localize(b.ts)).astimezone(ET) <= ts]
+            if hub_bars and (hub_bars[0].ts if hub_bars[0].ts.tzinfo
+                             else ET.localize(hub_bars[0].ts)).astimezone(ET) <= open_ + timedelta(minutes=1):
+                return self._compute_vwap(hub_bars)
+            resp = self.stock_client.get_stock_bars(StockBarsRequest(
+                symbol_or_symbols=self.ticker, timeframe=TimeFrame(1, TimeFrameUnit.Minute),
+                start=open_, end=ts + timedelta(minutes=1), feed="iex"))
+            raw = [b for b in (resp.data.get(self.ticker, []) or [])
+                   if b.close is not None and b.timestamp.astimezone(ET) <= ts]
+            return self._compute_vwap(raw) if raw else None
+        except Exception:
+            logger.warning("[ORBEngine] session VWAP for TP1 clock unavailable for %s",
+                           self.ticker, exc_info=True)
+            return None
+
     def _check_technicals_gate(self, direction: str, trigger_price: float, required: list,
                                mode: str = "daily", notify: bool = True,
                                quiet: bool = False,
@@ -3382,6 +3411,11 @@ class ORBEngine(GateWatchMixin):
 
         qty_to_close = action.get("qty", self.exit_manager.qty_remaining)
         closing_all  = qty_to_close >= self.exit_manager.qty_remaining
+        # Preserve-one floor (runner-exempt confluence sale): however the
+        # remaining quantity changes between evaluation and submission (a
+        # ladder cancel can book a concurrent fill), never sell into the
+        # final `preserve` contracts.
+        preserve = int(action.get("preserve") or 0)
         em       = self.exit_manager
         reason   = action.get("reason", "")
         entry_p  = em.entry_premium
@@ -3455,6 +3489,14 @@ class ORBEngine(GateWatchMixin):
                 return
             closing_all = qty_to_close >= em.qty_remaining
 
+        if preserve:
+            qty_to_close = min(qty_to_close, max(0, em.qty_remaining - preserve))
+            closing_all = False
+            if qty_to_close <= 0:
+                self.debug.emit("INFO", f"{_tag} {reason}: final runner preserved — "
+                                        f"nothing left to sell above the floor")
+                return
+
         order_ok   = False
         fill_order = None
         try:
@@ -3477,6 +3519,12 @@ class ORBEngine(GateWatchMixin):
 
         if not order_ok:
             return
+        # Broker accepted: only now is a confluence signal spent / an
+        # expired SL grace finished (a rejection above retries next tick).
+        try:
+            em.on_exit_submitted(action)
+        except Exception:
+            logger.error("[ORBEngine] on_exit_submitted failed", exc_info=True)
 
         mid_price    = (action.get("current_premium") or current_option_price or current_price)
         exit_premium = self._resolve_exit_premium(fill_order, mid_price) if fill_order else mid_price
@@ -4213,7 +4261,11 @@ class ORBEngine(GateWatchMixin):
             if pending:
                 self.debug.emit("ERROR", f"Stop follow-through: {len(pending)} limit order cancel(s) "
                                           f"still unconfirmed — attempting to sell anyway")
-            qty = em.qty_remaining
+            preserve = int(action.get("preserve") or 0)
+            qty = em.qty_remaining - preserve
+            if qty <= 0:
+                return
+            closing_all = preserve == 0
             contract, direction, entry_p = self.contract_symbol, self.position, em.entry_premium
             try:
                 fill_order = self.trading_client.submit_order(MarketOrderRequest(
@@ -4222,10 +4274,10 @@ class ORBEngine(GateWatchMixin):
                 logger.error("[ORBEngine] stop follow-through sell failed: %s", e)
                 self.debug.emit("ERROR", f"Stop follow-through sell failed: {e} — CHECK THE BROKER")
                 return
-            self._reserve_exit_qty(True, contract, qty)
+            self._reserve_exit_qty(closing_all, contract, qty)
             mid = self._current_option_price or current_price
             exit_premium = self._resolve_exit_premium(fill_order, mid) if fill_order else mid
-            self._finalize_exit({**action, "qty": qty}, contract, direction, qty, True,
+            self._finalize_exit({**action, "qty": qty}, contract, direction, qty, closing_all,
                                 current_price, exit_premium, entry_p)
 
     def submit_manual_exit(self, qty: int | None = None, limit_price: float | None = None) -> dict:
@@ -5268,9 +5320,12 @@ class ORBEngine(GateWatchMixin):
         if getattr(self, "_runner_state_persisted", None) == key:
             return
         try:
-            self.logger.update_exit_levels(
+            ok = self.logger.update_exit_levels(
                 trade_id=self.active_trade_id, exit_overrides_patch=state)
-            self._runner_state_persisted = key
+            # Advance the key only on a successful write — a False return
+            # (or exception) retries on the next tick.
+            if ok:
+                self._runner_state_persisted = key
         except Exception:
             logger.error("[ORBEngine] Failed to persist runner clock state", exc_info=True)
 
@@ -5287,7 +5342,8 @@ class ORBEngine(GateWatchMixin):
             # No invalidation tracker, but a structure-hold's TP1 clock
             # still needs the 5m-vs-VWAP closes.
             if getattr(em, "_structure_hold_active", False) and em.tp1_hit:
-                em.on_runner_bar(bar, None, self._live_session_vwap())
+                em.on_runner_bar(bar, None, self._live_session_vwap(),
+                                 clock_vwap=lambda: self._clock_session_vwap(bar))
                 self._persist_runner_state()
             return
         try:
@@ -5301,7 +5357,8 @@ class ORBEngine(GateWatchMixin):
             if not em.tp1_hit:
                 em.on_runner_bar(bar)   # keeps history warm; inert pre-TP1
                 return
-            fired = em.on_runner_bar(bar, self._runner_zones(), self._live_session_vwap())
+            fired = em.on_runner_bar(bar, self._runner_zones(), self._live_session_vwap(),
+                                    clock_vwap=lambda: self._clock_session_vwap(bar))
             self._persist_runner_state()
             if fired:
                 n = em.runner_exit_sell_qty()
