@@ -124,11 +124,16 @@ TIME_STOP           No progress toward TP1 within the strategy's time-stop windo
 RUNNER_INVALIDATION Post-TP1 managed contracts (all but the final runner) sold
                     on a structure break + a second signal; the final runner is
                     sold only on a close back inside the opening range.
-RUNNER_TP1_CLOCK    Structure-hold runner sold: premium sat at/below the TP1
-                    price for 25 minutes AND 5 consecutive 5m underlying closes
-                    were on the wrong side of session VWAP.
+RUNNER_TP1_CLOCK    Structure-hold runner sold: a clock started when premium
+                    first touched the TP1 price (the configured runner_clock_minutes
+                    window, not a fixed length) and ran out without premium
+                    recovering >15% above TP1; at that point premium was at/below
+                    TP1 AND 5 consecutive 5m underlying closes were on the wrong
+                    side of session VWAP. This can close below entry — it is a
+                    runner exit, not a target hit.
 RUNNER_ORIGINAL_STOP Structure-hold runner sold at the original pre-TP1 stop
-                    after its 15-minute grace expired.
+                    after its grace window (the configured runner_sl_grace_seconds,
+                    not a fixed length) expired.
 RUNNER_FLOOR_STOP   Post-TP1 runner hit its profit floor (entry + runner_floor_pct).
 
 ─── Output Format ───────────────────────────────────────────────────────────

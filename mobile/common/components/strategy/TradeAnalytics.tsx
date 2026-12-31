@@ -416,7 +416,10 @@ const Metric = ({ label, value, color, colors }: {
 // ── ExitQualityCard (Stats tab) ───────────────────────────────────────────────
 
 const EXIT_BUCKETS: { key: string; label: string; reasons: string[] }[] = [
-  { key: 'target',    label: 'Target hit', reasons: ['TP1', 'TP2', 'TP2_FULL_CLOSE', 'RUNNER_TRAIL_STOP', 'RUNNER_INVALIDATION', 'RUNNER_FLOOR_STOP', 'RUNNER_TP1_CLOCK'] },
+  { key: 'target',    label: 'Target hit', reasons: ['TP1', 'TP2', 'TP2_FULL_CLOSE', 'RUNNER_TRAIL_STOP', 'RUNNER_INVALIDATION', 'RUNNER_FLOOR_STOP'] },
+  // The TP1 clock can close the runner below entry — not a target hit, and
+  // kept out of the targets-vs-stops health signal.
+  { key: 'runner',    label: 'Runner exit', reasons: ['RUNNER_TP1_CLOCK'] },
   { key: 'breakeven', label: 'Breakeven',  reasons: ['BREAKEVEN_STOP'] },
   { key: 'stopped',   label: 'Stopped',    reasons: ['HARD_STOP', 'HARD_STOP_STOCK', 'HARD_STOP_FLOOR', 'RUNNER_ORIGINAL_STOP'] },
   { key: 'eod',       label: 'EOD',        reasons: ['EOD_CLOSE', 'EOD_HARD_CLOSE'] },
@@ -438,7 +441,7 @@ export function ExitQualityCard({ trades, colors }: { trades: ORBTrade[]; colors
   if (buckets.total === 0) return null;
 
   const tint: Record<string, string> = {
-    target: colors.success, breakeven: '#F59E0B', stopped: colors.error,
+    target: colors.success, runner: '#3B82F6', breakeven: '#F59E0B', stopped: colors.error,
     eod: '#8B5CF6', other: colors.tabBarInactive,
   };
 
@@ -446,7 +449,7 @@ export function ExitQualityCard({ trades, colors }: { trades: ORBTrade[]; colors
     <View style={[a.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
       <Text style={[a.sectionTitle, { color: colors.text }]}>How Trades Ended</Text>
       <Text style={[a.sectionSub, { color: colors.tabBarInactive }]}>
-        More green (targets) than red (stops) is the health signal
+        More green (targets) than red (stops) is the health signal; runner exits (blue) are neutral
       </Text>
       <View style={a.exitBar}>
         {buckets.counts.filter(b => b.count > 0).map(b => (

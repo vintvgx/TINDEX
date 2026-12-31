@@ -251,6 +251,7 @@ class ExitManager:
         self._runner_sl_grace_seconds = int(profile.get("runner_sl_grace_seconds")
                                             or RUNNER_SL_GRACE_SECONDS)
         self._runner_sl_grace_start = _parse_iso_et(profile.get("runner_sl_grace_start"))
+        self._runner_sl_expiry_logged = False
         self._runner_sl_recovery_start = None
         self._runner_sl_ticks = 0
 
@@ -701,7 +702,11 @@ class ExitManager:
         if self._structure_hold_active:
             _hold_action = (self._runner_clock_step(current_option_price)
                             or self._runner_original_sl_step(current_option_price))
-            if _hold_action is not None:
+            # A pending grace HOLD must not mask an actionable invalidation
+            # (orb_failed is a clear reversal; confluence still sells the
+            # managed contracts). The grace itself stays pending.
+            if _hold_action is not None and not (
+                    _hold_action["type"] == "HOLD" and self.runner_exit_sell_qty() > 0):
                 return _hold_action
 
         # Premium-based stop. Before TP1: hard stop at entry × (1 - max_loss_pct).
@@ -1027,13 +1032,14 @@ class ExitManager:
             if sell_qty >= self.qty_remaining:
                 return self._action("CLOSE_ALL", self.qty_remaining, "RUNNER_INVALIDATION",
                                     current_option_price)
-            # Acted on: stop confluence re-firing every bar while the
-            # partial fills; a later orb_failed can still fire.
+            # Confluence is acknowledged only once the broker accepts the
+            # sale (on_exit_submitted) — a rejected order must retry. The
+            # action carries a preserve-one floor so the executor can never
+            # sell the final runner, even if a ladder cancel books a fill.
             self._log_decision("RUNNER_INVALIDATION_PARTIAL", qty=sell_qty,
                                kept=self.qty_remaining - sell_qty, price=current_option_price)
-            self._runner_exit.consume_confluence()
             return self._action("CLOSE_PARTIAL", sell_qty, "RUNNER_INVALIDATION",
-                                current_option_price)
+                                current_option_price, preserve=1)
 
         return self._action("HOLD", 0, "")
 
@@ -1120,9 +1126,14 @@ class ExitManager:
                                    qty_remaining=self.qty_remaining)
             elapsed = (self._now() - self._runner_sl_grace_start).total_seconds()
             if elapsed >= self._runner_sl_grace_seconds:
-                self._log_decision("RUNNER_SL_GRACE_EXPIRED", price=price, stop=lvl,
-                                   elapsed_sec=int(elapsed))
-                self._runner_sl_grace_start = None
+                # The expired deadline is KEPT until the broker accepts the
+                # sale (on_exit_submitted) or a recovery cancels the breach,
+                # so a rejected order retries the exit instead of granting
+                # a fresh grace.
+                if not self._runner_sl_expiry_logged:
+                    self._runner_sl_expiry_logged = True
+                    self._log_decision("RUNNER_SL_GRACE_EXPIRED", price=price, stop=lvl,
+                                       elapsed_sec=int(elapsed))
                 return self._action("CLOSE_ALL", self.qty_remaining,
                                     "RUNNER_ORIGINAL_STOP", price)
             return self._action("HOLD", 0, "RUNNER_SL_GRACE")
@@ -1143,6 +1154,21 @@ class ExitManager:
         self._log_decision("RUNNER_SL_GRACE_CANCELLED", price=price, stop=lvl)
         self._runner_sl_grace_start = None
         self._runner_sl_recovery_start = None
+        self._runner_sl_expiry_logged = False
+
+    def on_exit_submitted(self, action: dict) -> None:
+        """Engine ack: the broker accepted this exit. Only now is the
+        confluence signal spent and an expired SL grace finished — a
+        rejected order leaves both pending so the next tick retries."""
+        if not action:
+            return
+        if (action.get("reason") == "RUNNER_INVALIDATION" and action.get("preserve")
+                and self._runner_exit is not None):
+            self._runner_exit.consume_confluence()
+        if action.get("type") == "CLOSE_ALL":
+            self._runner_sl_grace_start = None
+            self._runner_sl_recovery_start = None
+            self._runner_sl_expiry_logged = False
 
     def runner_persist_state(self) -> dict:
         """exit_overrides patch for restart survival (engine writes it on
@@ -1155,11 +1181,11 @@ class ExitManager:
                                       if self._runner_sl_grace_start else None),
         }
 
-    def _on_5m_vwap_close(self, bar, vwap: float | None) -> None:
+    def _on_5m_vwap_close(self, bar, vwap) -> None:
         """Track consecutive 5m closes on the wrong side of session VWAP
         (above for PUT, below for CALL). Counted only under structure-hold;
         a right-side close resets the streak; unknown VWAP changes nothing."""
-        if not self._structure_hold_active or not vwap:
+        if not self._structure_hold_active or vwap is None:
             return
         get = (lambda k: bar.get(k)) if isinstance(bar, dict) else (lambda k: getattr(bar, k, None))
         close, ts = get("close"), get("ts")
@@ -1170,6 +1196,16 @@ class ExitManager:
         # 5-minute boundary of the session (09:30 ET anchored).
         session_open = ts.replace(hour=9, minute=30, second=0, microsecond=0)
         if ts < session_open or (int((ts - session_open).total_seconds() // 60) + 1) % 5 != 0:
+            return
+        # `vwap` is a float or a zero-arg callable (resolved only here, on
+        # the 5m close, so the engine can compute the full-session VWAP at
+        # that bar without doing it every minute). Unknown -> no change.
+        if callable(vwap):
+            try:
+                vwap = vwap()
+            except Exception:
+                vwap = None
+        if not vwap:
             return
         wrong = close > vwap if self.direction == "PUT" else close < vwap
         if wrong:
@@ -1201,12 +1237,15 @@ class ExitManager:
         if self._runner_exit is not None and not self._runner_exit.seeded:
             self._runner_exit.seed(bars_1m)
 
-    def on_runner_bar(self, bar, zones: list | None = None, vwap: float | None = None) -> dict | None:
+    def on_runner_bar(self, bar, zones: list | None = None, vwap: float | None = None,
+                      clock_vwap=None) -> dict | None:
         """Feed one closed 1m underlying bar to the runner exit. Arms on the
         first bar after TP1; returns the fire detail once, else None."""
-        # 5m closes vs session VWAP for the TP1 clock (independent of the
-        # invalidation tracker; counted only under structure-hold).
-        self._on_5m_vwap_close(bar, vwap)
+        # 5m closes vs the per-bar SESSION VWAP for the TP1 clock
+        # (`clock_vwap`: float or callable). Deliberately NOT the hub-status
+        # `vwap` the invalidation tracker uses — that one is stale between
+        # ORB events and omits the opening bars.
+        self._on_5m_vwap_close(bar, clock_vwap)
         rx = self._runner_exit
         if rx is None:
             return None
@@ -1258,14 +1297,17 @@ class ExitManager:
         return time(h, m)
 
     def _action(self, action_type: str, qty: int, reason: str,
-                current_premium: float = None) -> dict:
+                current_premium: float = None, preserve: int = 0) -> dict:
         if action_type != "HOLD":
             self._log_decision("EXIT", action=action_type, qty=qty, reason=reason, price=current_premium,
                                stop=self.hard_stop, floor=self._sl_outer_floor if self._sl_floor_enabled else None,
                                tp1=self.tp1, tp1_hit=self.tp1_hit, be_stop_active=self.be_stop_active,
                                qty_remaining=self.qty_remaining)
-        return {"type": action_type, "qty": qty, "reason": reason,
-                "current_premium": current_premium}
+        out = {"type": action_type, "qty": qty, "reason": reason,
+               "current_premium": current_premium}
+        if preserve:
+            out["preserve"] = preserve   # contracts the executor must leave open
+        return out
 
     def _log_decision(self, event: str, **fields) -> None:
         """One structured `[EXIT_DECISION] {json}` line per exit decision or
